@@ -90,6 +90,8 @@ class G2Gripper(Gripper, EasyResource, register=False):
         self.closed_tolerance = 0.03
         self.settle_s = 3.0
         self._moving = False
+        self._move_id = 0  # bumped by every move and stop; a move ends once it is no longer current
+        self._warned_set_position = False
 
     @classmethod
     def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> Self:
@@ -137,13 +139,14 @@ class G2Gripper(Gripper, EasyResource, register=False):
         if isinstance(result, int) and result != 0:
             raise RuntimeError(f"direct_move failed ({result})")
 
-    async def _settle(self) -> None:
-        """Wait until the gripper stops moving (or settle_sec passes). The GDK reports no
-        gripper velocity, so this watches the position stop changing."""
+    async def _settle(self, move_id: int) -> None:
+        """Wait until the gripper stops moving (or settle_sec passes, or a newer move or stop
+        replaces this one). The GDK reports no gripper velocity, so this watches the position
+        stop changing."""
         deadline = time.monotonic() + self.settle_s
         await asyncio.sleep(0.3)
         last: Optional[List[float]] = None
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and move_id == self._move_id:
             positions = [float(gdk.get(j, "position", 0.0) or 0.0) for j in await self._joints()]
             if last is not None and positions and all(abs(a - b) < 0.005 for a, b in zip(positions, last)):
                 return
@@ -151,12 +154,15 @@ class G2Gripper(Gripper, EasyResource, register=False):
             await asyncio.sleep(0.15)
 
     async def _move(self, position: float) -> None:
+        self._move_id += 1
+        move_id = self._move_id
         self._moving = True
         try:
             await self.set_position(position)
-            await self._settle()
+            await self._settle(move_id)
         finally:
-            self._moving = False
+            if move_id == self._move_id:
+                self._moving = False
 
     async def open(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs):
         await self._move(self.open_position)
@@ -199,6 +205,7 @@ class G2Gripper(Gripper, EasyResource, register=False):
         return Gripper.Properties(percent_open_supported=True)
 
     async def stop(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs):
+        self._move_id += 1
         self._moving = False
 
     async def is_moving(self) -> bool:
@@ -230,6 +237,13 @@ class G2Gripper(Gripper, EasyResource, register=False):
     async def do_command(self, command: Mapping[str, ValueTypes], *, timeout: Optional[float] = None, **kwargs) -> Mapping[str, ValueTypes]:
         cmd = command.get("command")
         if cmd == "set_position":
+            if not self._warned_set_position:
+                self._warned_set_position = True
+                LOGGER.warning(
+                    "%s: the set_position DoCommand is deprecated; use SetPercentOpen, whose scale is reversed "
+                    "(set_position: 0 = open, 1 = closed; SetPercentOpen: 0 = closed, 1 = open)",
+                    self.name,
+                )
             await self._move(float(command["position"]))  # type: ignore[arg-type]
             return {"ok": True}
         if cmd == "state":

@@ -173,6 +173,63 @@ async def test_gripper(x2ros):
     assert (await g.do_command({"command": "state"}))["state"] == "reached"
 
 
+@pytest.mark.parametrize("attrs,targets", [({}, (0.0, 0.5, 1.0)), ({"open_position": 0.9, "closed_position": 0.1}, (0.1, 0.5, 0.9))])
+async def test_gripper_percent_open(x2ros, attrs, targets):
+    x2ros.set_mode(aimdk.ARM_MODE)
+    g = make(gripper.X2RightGripper, **attrs)
+    assert (await g.get_properties()).percent_open_supported
+    for p, position in zip((0.0, 0.5, 1.0), targets):
+        await g.set_percent_open(p)
+        assert aimdk.upper_body().claw["right"] == pytest.approx(position)
+        assert await g.get_percent_open() == pytest.approx(p)
+        assert not await g.is_moving()
+    for bad in (-0.1, 1.1, float("nan")):
+        with pytest.raises(ValueError):
+            await g.set_percent_open(bad)
+    assert aimdk.upper_body().claw["right"] == pytest.approx(targets[-1])
+
+
+async def test_gripper_get_percent_open(x2ros, monkeypatch):
+    g = make(gripper.X2RightGripper, open_position=0.9, closed_position=0.1)
+    for position, want in ((0.3, 0.25), (0.95, 1.0), (0.05, 0.0)):
+        monkeypatch.setattr(g, "_state", lambda position=position: Bag(position=position, state=0))
+        assert await g.get_percent_open() == pytest.approx(want)
+    g.closed_position = 0.9
+    assert await g.get_percent_open() == 1.0  # open and closed are the same place
+    monkeypatch.setattr(g, "_state", lambda: None)
+    with pytest.raises(RuntimeError, match="claw state"):
+        await g.get_percent_open()
+
+
+async def test_gripper_new_target_replaces_move(x2ros, monkeypatch):
+    x2ros.set_mode(aimdk.ARM_MODE)
+    g = make(gripper.X2RightGripper, settle_sec=10)
+    monkeypatch.setattr(g, "_state", lambda: Bag(position=0.5, state=1))  # the claw never settles
+    first = asyncio.create_task(g.set_percent_open(1.0))
+    await asyncio.sleep(0.1)
+    assert await g.is_moving()
+    second = asyncio.create_task(g.set_percent_open(0.0))
+    assert await asyncio.wait_for(first, 1.0) is None
+    await asyncio.sleep(0.05)
+    assert not second.done() and aimdk.upper_body().claw["right"] == 0.0
+    await g.stop()
+    await asyncio.wait_for(second, 1.0)
+    assert aimdk.upper_body().claw["right"] == 0.5  # stop holds where the claw is
+    monkeypatch.setattr(g, "_state", lambda: Bag(position=0.5, state=0))
+    assert not await g.is_moving()
+
+
+async def test_gripper_set_position_deprecated(x2ros, monkeypatch):
+    x2ros.set_mode(aimdk.ARM_MODE)
+    warned = []
+    monkeypatch.setattr(gripper.LOGGER, "warning", lambda *args: warned.append(args))
+    g = make(gripper.X2RightGripper)
+    for _ in range(2):
+        assert await g.do_command({"command": "set_position", "position": 0.25}) == {"position": 0.25}
+        assert aimdk.upper_body().claw["right"] == 0.25
+    assert len(warned) == 1 and "SetPercentOpen" in warned[0][0]
+
+
 # --- base ---
 
 

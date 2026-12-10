@@ -21,9 +21,13 @@ true while the claw reports a stall.
 | `settle_sec`      | float | Optional  | How long `open` and `grab` wait for the claw (default `3`). |
 | `auto_mode`       | bool  | Optional  | Switch to `UPPERBODY_REMOTE_SPLIT` instead of failing (default `false`). |
 
+## Percent open
+
+`SetPercentOpen` and `GetPercentOpen` are supported: 0.0 is `closed_position` (where `grab` goes) and 1.0 is `open_position` (where `open` goes). `SetPercentOpen` waits like `open` and `grab`; a new target or `stop` ends the move in flight.
+
 ## DoCommand
 
 | Command        | Arguments  | Description |
 |----------------|------------|-------------|
 | `state`        |            | Position, velocity, effort, state (`reached`, `moving`, `stalled`, `dropped`) and fault. |
-| `set_position` | `position` | Move the claw to a position between 0 (closed) and 1 (open). |
+| `set_position` | `position` | Deprecated: use `SetPercentOpen`. Move the claw to a position between 0 (closed) and 1 (open). |
