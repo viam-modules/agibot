@@ -35,11 +35,11 @@ effort is at least `holding_effort` and it stopped more than `closed_tolerance` 
 
 ## Percent open
 
-`SetPercentOpen` and `GetPercentOpen` are supported: 0.0 is `closed_position` (where `grab` goes) and 1.0 is `open_position` (where `open` goes).
+`SetPercentOpen` and `GetPercentOpen` are supported: 0.0 is `closed_position` (where `grab` goes) and 1.0 is `open_position` (where `open` goes). `SetPercentOpen` waits like `open` and `grab`; a new target or `stop` ends the move in flight.
 
 ## DoCommand
 
 | Command        | Arguments  | Description |
 |----------------|------------|-------------|
-| `set_position` | `position` | Move to a position from 0.0 (open) to 1.0 (closed). |
+| `set_position` | `position` | Deprecated: use `SetPercentOpen`, whose scale is reversed (0.0 closed, 1.0 open). Move to a position from 0.0 (open) to 1.0 (closed). |
 | `state`        |            | The raw end-effector state: joint position (rad on the omnipicker), velocity, effort, current, temperature and errors. |

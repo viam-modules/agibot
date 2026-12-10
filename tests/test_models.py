@@ -1,6 +1,7 @@
 import asyncio
 import enum
 import io
+import itertools
 import json
 import math
 import os
@@ -478,6 +479,57 @@ async def test_gripper_percent_open(fake):
     fake.gripper_position = gripper.OMNIPICKER_OPEN_RAD * 0.25
     assert await g.get_percent_open() == pytest.approx(0.25)
     assert (await g.get_properties()).percent_open_supported
+
+
+async def test_gripper_percent_open_mapping(fake):
+    g = make(gripper.G2RightGripper, settle_sec=0.3, open_position=0.2, closed_position=0.8)
+    for p, position in ((0.0, 0.8), (0.5, 0.5), (1.0, 0.2)):
+        await g.set_percent_open(p)
+        assert fake.ee_moves[-1][1] == [pytest.approx(gripper.omnipicker_joint(position))]
+        assert not await g.is_moving()
+    await g.set_percent_open(1.5)  # out of range targets clamp
+    assert fake.ee_moves[-1][1] == [pytest.approx(gripper.omnipicker_joint(0.2))]
+    await g.set_percent_open(-1.0)
+    assert fake.ee_moves[-1][1] == [pytest.approx(gripper.omnipicker_joint(0.8))]
+    fake.gripper_position = gripper.omnipicker_joint(0.5)
+    assert await g.get_percent_open() == pytest.approx(0.5)
+    fake.gripper_position = gripper.OMNIPICKER_OPEN_RAD  # past open_position
+    assert await g.get_percent_open() == 1.0
+    fake.gripper_position = gripper.OMNIPICKER_CLOSED_RAD  # past closed_position
+    assert await g.get_percent_open() == 0.0
+
+
+async def test_gripper_new_target_replaces_move(fake, monkeypatch):
+    g = make(gripper.G2RightGripper, settle_sec=10)
+    ticks = itertools.count()
+
+    async def joints():  # the position never stops changing, so only a newer move or stop ends one
+        return [{"position": next(ticks) * 0.01}]
+
+    monkeypatch.setattr(g, "_joints", joints)
+    first = asyncio.create_task(g.set_percent_open(1.0))
+    await asyncio.sleep(0.1)
+    assert await g.is_moving()
+    second = asyncio.create_task(g.set_percent_open(0.0))
+    assert await asyncio.wait_for(first, 1.0) is None
+    assert await g.is_moving() and not second.done()
+    assert fake.ee_moves[-1][1] == [gripper.OMNIPICKER_CLOSED_RAD]
+    await g.stop()
+    await asyncio.wait_for(second, 1.0)
+    assert not await g.is_moving()
+    assert fake.ee_moves[-1][1] == [gripper.OMNIPICKER_CLOSED_RAD]
+
+
+async def test_gripper_set_position_deprecated(fake, monkeypatch):
+    warned = []
+    monkeypatch.setattr(gripper.LOGGER, "warning", lambda *args: warned.append(args))
+    g = make(gripper.G2LeftGripper, settle_sec=0.3)
+    for _ in range(2):
+        assert await g.do_command({"command": "set_position", "position": 0.5}) == {"ok": True}
+        assert fake.ee_moves[-1][1] == [gripper.OMNIPICKER_OPEN_RAD / 2]
+    assert len(warned) == 1 and "SetPercentOpen" in warned[0][0]
+    await make(gripper.G2LeftGripper, settle_sec=0.3).do_command({"command": "set_position", "position": 0.5})
+    assert len(warned) == 2  # once per resource
 
 
 async def test_gripper_inputs(fake):

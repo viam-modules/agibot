@@ -11,6 +11,7 @@ from typing import Any, ClassVar, Dict, Mapping, Optional
 
 from typing_extensions import Self
 from viam.components.gripper import Gripper
+from viam.logging import getLogger
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import KinematicsFileFormat, ResourceName
 from viam.resource.base import ResourceBase
@@ -18,6 +19,8 @@ from viam.resource.easy_resource import EasyResource
 from viam.utils import ValueTypes, struct_to_dict
 
 from . import aimdk
+
+LOGGER = getLogger(__name__)
 
 # HandState.state for a claw.
 CLAW_STATES = {0: "reached", 1: "moving", 2: "stalled", 3: "dropped"}
@@ -35,6 +38,8 @@ class X2Gripper(Gripper, EasyResource, register=False):
         self.settle_s = 3.0
         self.auto_mode = False
         self._moving = False
+        self._move_id = 0  # bumped by every move and stop; a move ends once it is no longer current
+        self._warned_set_position = False
 
     @classmethod
     def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> Self:
@@ -63,22 +68,27 @@ class X2Gripper(Gripper, EasyResource, register=False):
         return aimdk.claw_state(self.SIDE)
 
     async def _move(self, position: float) -> Optional[Any]:
-        await aimdk.require_mode([aimdk.ARM_MODE], self.auto_mode, f"moving {self.name}")
-        await aimdk.ensure_input_source()
-        await aimdk.check_control(f"moving {self.name}")
+        self._move_id += 1
+        move_id = self._move_id
         self._moving = True
         try:
+            await aimdk.require_mode([aimdk.ARM_MODE], self.auto_mode, f"moving {self.name}")
+            await aimdk.ensure_input_source()
+            await aimdk.check_control(f"moving {self.name}")
+            if move_id != self._move_id:
+                return self._state()
             await asyncio.to_thread(aimdk.upper_body().set_claw, self.SIDE, position)
             start = time.monotonic()
             await asyncio.sleep(0.2)
-            while time.monotonic() - start < self.settle_s:
+            while time.monotonic() - start < self.settle_s and move_id == self._move_id:
                 s = self._state()
                 if s is not None and int(getattr(s, "state", 1)) != 1:
                     return s
                 await asyncio.sleep(0.05)
             return self._state()
         finally:
-            self._moving = False
+            if move_id == self._move_id:
+                self._moving = False
 
     async def open(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs):
         await self._move(self.open_position)
@@ -91,7 +101,30 @@ class X2Gripper(Gripper, EasyResource, register=False):
         s = self._state()
         return Gripper.HoldingStatus(is_holding_something=s is not None and int(getattr(s, "state", 0)) == 2)
 
+    async def set_percent_open(
+        self, percent_open: float, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs
+    ):
+        """0.0 = closed_position (where grab goes), 1.0 = open_position (where open goes)."""
+        if not 0.0 <= percent_open <= 1.0:
+            raise ValueError("percent_open must be between 0 (closed) and 1 (open)")
+        await self._move(self.closed_position + percent_open * (self.open_position - self.closed_position))
+
+    async def get_percent_open(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> float:
+        s = self._state()
+        if s is None:
+            raise RuntimeError(f"no {self.SIDE} claw state from the robot")
+        span = self.open_position - self.closed_position
+        if span == 0:
+            return 1.0
+        return min(1.0, max(0.0, (float(getattr(s, "position", 0.0)) - self.closed_position) / span))
+
+    async def get_properties(
+        self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs
+    ) -> Gripper.Properties:
+        return Gripper.Properties(percent_open_supported=True)
+
     async def stop(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs):
+        self._move_id += 1
         s = self._state()
         if s is not None and aimdk.upper_body().streaming:
             await asyncio.to_thread(aimdk.upper_body().set_claw, self.SIDE, float(getattr(s, "position", self.open_position)))
@@ -126,6 +159,11 @@ class X2Gripper(Gripper, EasyResource, register=False):
                 "fault": CLAW_FAULTS.get(int(getattr(s, "faultcode", -1)), str(getattr(s, "faultcode", None))),
             }
         if cmd == "set_position":
+            if not self._warned_set_position:
+                self._warned_set_position = True
+                LOGGER.warning(
+                    "%s: the set_position DoCommand is deprecated; use SetPercentOpen (same scale: 0 = closed, 1 = open)", self.name
+                )
             position = float(command.get("position", -1))  # type: ignore[arg-type]
             if not 0.0 <= position <= 1.0:
                 raise ValueError("position must be between 0 (closed) and 1 (open)")
