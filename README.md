@@ -181,10 +181,27 @@ world
     │   │   └── gripper-left   claw center, about 130 mm past the wrist (approximate)
     │   ├── arm-right
     │   │   └── gripper-right
-    │   └── head         torso → head_pitch_link, where the head cameras mount
+    │   ├── head         torso → head_pitch_link, where the head cameras mount
+    │   │   ├── camera-head-color   RGB-D camera, its optical frame (+Z out of the lens)
+    │   │   └── camera-head-depth   same mount
+    │   └── lidar        chest lidar, on the torso
     ├── leg-left         pelvis → left ankle
-    └── leg-right
+    ├── leg-right
+    └── leg-odometry     the pelvis, facing the way base_link does
 ```
+
+The lidar and head camera mounts are AgiBot's, from the X2 Ultra -N description (v1.4.0):
+`lidar_chest_front_joint` on `torso_link` and `rgbd_head_front_joint` on `head_pitch_link`, the links the
+waist and head chains end at, so the lidar moves with the waist and the cameras with the head. The
+description has one mount for the RGB-D camera, which the color and depth components share. On an
+X2 Ultra (v1.3.0) the lidar mount is the same and the RGB-D mount is within 3 mm of it.
+
+The description turns the lidar's frame -90° about the forward axis, which puts the lidar's own +Y
+pointing down and +Z to the left. These mounts have not yet been checked against clouds and images
+from a robot.
+
+The IMU has no frame: the description has IMUs in the pelvis and in the torso, and which of them
+the `torso` and `chest` topics read is not documented.
 
 ## Kinematics
 
