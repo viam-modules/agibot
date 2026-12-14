@@ -203,6 +203,14 @@
       "model": "viam:agibot:x2-movementsensor",
       "attributes": {
         "imu": "torso"
+      },
+      "frame": {
+        "parent": "waist",
+        "translation": {
+          "x": -24.88,
+          "y": 1.94,
+          "z": 107.52
+        }
       }
     },
     {

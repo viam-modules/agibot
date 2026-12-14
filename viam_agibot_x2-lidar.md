@@ -21,8 +21,8 @@ A Viam `camera` that serves the X2 Ultra's chest lidar (`/aima/hal/sensor/lidar_
 Points are in the lidar's own frame. To place them on the robot, give the component AgiBot's mount
 from its description: parent `waist` (whose chain ends at `torso_link`), translation
 `{"x": 102.63, "y": 0, "z": 181.58}` mm, orientation `ov_degrees` `{"x": 0, "y": 1, "z": 0, "th": -90}`
-(-90° about the forward axis). The [example fragment](x2_fragment_example.json) has it. The lidar
-then moves with the waist.
+(-90° about the forward axis: the lidar is mounted on its side). The
+[example fragment](x2_fragment_example.json) has it. The lidar then moves with the waist.
 
 ## Asking for the times of one cloud
 
@@ -45,7 +45,9 @@ that does not know it is not affected.
 
 ## Images
 
-`GetImages` returns two JPEG projections of the latest scan, so the lidar shows in the Viam app's camera card:
+`GetImages` returns two JPEG projections of the latest scan, so the lidar shows in the Viam app's camera card.
+The lidar is mounted on its side, so the images first turn its points into the torso's axes (AgiBot's
+mount: forward stays forward, the lidar's +Z is left and its +Y is down):
 
 | Source name | What it shows |
 |-------------|---------------|

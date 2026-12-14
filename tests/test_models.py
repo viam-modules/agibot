@@ -1242,6 +1242,9 @@ def _urdf_mount(path, joint):
         ("lidar", "lidar_chest_front_joint", "waist", "x2_ultra_n_waist.urdf"),
         ("camera-head-color", "rgbd_head_front_joint", "head", "x2_ultra_n_head.urdf"),
         ("camera-head-depth", "rgbd_head_front_joint", "head", "x2_ultra_n_head.urdf"),
+        # The torso topic's IMU: on an X2 Ultra -N standing still, its gravity placed on torso_link
+        # matched the floor the lidar saw (4.6 against 4.5 degrees of lean; 3.3 on the pelvis).
+        ("imu", "imu_in_torso_joint", "waist", "x2_ultra_n_waist.urdf"),
     ],
 )
 def test_x2_fragment_sensor_frames_match_urdf(component, joint, parent, chain):
@@ -1257,8 +1260,19 @@ def test_x2_fragment_sensor_frames_match_urdf(component, joint, parent, chain):
     assert frame["parent"] == parent
     t = frame["translation"]
     assert [v * 1000 for v in xyz] == pytest.approx([t["x"], t["y"], t["z"]], abs=0.01)
-    ov = frame["orientation"]["value"]
+    no_turn = {"value": {"x": 0, "y": 0, "z": 1, "th": 0}}
+    ov = frame.get("orientation", no_turn)["value"]
     assert quat_to_ov(matrix_to_quat(rot)) == pytest.approx((ov["x"], ov["y"], ov["z"], ov["th"]), abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "description, joint",
+    [("v1.3.0/x2_ultra.urdf", "lidar_chest_front"), ("v1.4.0/X2-Ultra.urdf", "lidar_chest_front_joint")],
+)
+def test_x2_lidar_images_turn_by_the_description_mount(description, joint):
+    # Every X2 has the lidar on its side, the same way: the images turn its points by this.
+    _, _, rot = _urdf_mount(os.path.join(ROOT, "third_party", "agibot_x2_urdf", description), joint)
+    assert np.allclose(x2_lidar.TO_TORSO, rot, atol=1e-9)
 
 
 def test_x2_fragment_leg_odometry_sits_at_the_pelvis():
