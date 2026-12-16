@@ -230,6 +230,9 @@ class Robot(RobotBody):
 
 class MotionControl:
     def joint_control_request(self, req):
+        # The GDK plans from where the joints are, and refuses a plan of zero length.
+        if all(abs(WORLD.joints[n] - p) < 1e-9 for n, p in zip(req.joint_names, req.joint_positions)):
+            raise RuntimeError("JointControlRequest failed: filter positions size must be larger than 1")
         WORLD.joint_requests.append(req)
         for n, p in zip(req.joint_names, req.joint_positions):
             if n != WORLD.stuck_joint:

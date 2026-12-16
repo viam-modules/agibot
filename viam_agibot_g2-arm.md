@@ -51,8 +51,10 @@ body don't: the GDK has no way to make them compliant, and a compliant waist wou
 
 Turning it on switches the robot to joint impedance mode (`Robot.set_control_mode(3)`) and sets the
 arm's stiffness to `manual_mode_kp` with `Robot.set_joint_impedance`. Every 100 ms it checks the arm
-and, once you've moved it more than 0.5° from the last target, commands its measured position, so it
-stays where you leave it (the GDK rejects a target the arm is already at). Moves are refused until
+and, once you've moved it more than 2° from the last target, servoes to its measured position with
+`Robot.joint_servo_control`, so it stays where you leave it. The 2° deadband is larger than the arm's
+sag under gravity at manual stiffness, so the arm doesn't creep down. It needs a GDK with
+`joint_servo_control`; without one the arms report manual mode unsupported. Moves are refused until
 you turn it off; `stop` doesn't turn it off. Turning it off holds the arm where it is, restores the
 first stiffness the module saw for that arm since it started, and switches back to position mode (1) once neither arm
 is in manual mode. Closing the component (a reconfigure or shutdown) turns it off too.

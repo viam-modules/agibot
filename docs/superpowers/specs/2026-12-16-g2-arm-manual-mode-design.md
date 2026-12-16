@@ -59,9 +59,17 @@ return False.
 
 ### Follow task
 
-Every `MANUAL_FOLLOW_PERIOD_S` (0.1 s): read this arm's joints, send them as the target at zero velocity
-through the existing `_send`. This keeps the impedance spring from pulling the arm back. An error is
-logged and ends manual mode for that arm.
+Every `MANUAL_FOLLOW_PERIOD_S` (0.1 s): read this arm's joints and, once they are more than
+`MANUAL_FOLLOW_DEADBAND_RAD` (2°) from the last target, servo to them with `servo.send`
+(`Robot.joint_servo_control`). This keeps the impedance spring from pulling the arm back. An error is
+logged and ends manual mode for that arm. Manual mode needs `servo.supported()`; without it the arms
+report it unsupported.
+
+Revised after the first on-robot check: the original loop sent the measured position through
+`_send` (`joint_control_request`), which plans from where the joints are and so refused every target
+with "filter positions size must be larger than 1". Servo control takes a position directly. The
+deadband went from 0.5° to 2° because the left arm sagged about 0.6° under gravity at the default
+manual stiffness; a deadband below the sag would follow it and let the arm creep down.
 
 ### Other methods
 

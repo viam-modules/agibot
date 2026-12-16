@@ -511,17 +511,19 @@ async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
     assert await a.get_manual_mode()
     assert fake.control_mode == 3
     assert fake.kp == LOW_KP + ROBOT_KP
+    # A still arm, or one sagging a little under gravity at low stiffness, gets no commands:
+    # following the sag would let the arm creep down.
+    fake.joints[fake_gdk.ARM_L[1]] = math.radians(1)
     await asyncio.sleep(0.05)
-    assert fake.joint_requests == []  # a still arm gets no commands
+    assert fake.servo_requests == []
     # Someone pushes joint 1 and holds it there (a stuck joint ignores commands, like a hand would):
-    # the follow task makes the pushed pose the target.
+    # the follow task servoes to the pushed pose.
     fake.stuck_joint = fake_gdk.ARM_L[0]
     fake.joints[fake_gdk.ARM_L[0]] = 0.3
     await asyncio.sleep(0.05)
-    req = fake.joint_requests[-1]
+    req = fake.servo_requests[-1]
     assert req.joint_names == fake_gdk.ARM_L
     assert req.joint_positions[0] == pytest.approx(0.3)
-    assert req.joint_velocities == [0.0] * 7
     with pytest.raises(RuntimeError, match="manual mode"):
         await a.move_to_joint_positions(JointPositions(values=[0] * 7))
     await a.stop()  # stop is not a way out of manual mode
@@ -529,12 +531,22 @@ async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
     fake.stuck_joint = None
     await a.set_manual_mode(False)
     assert not await a.get_manual_mode()
+    assert fake.joint_requests == []  # planned moves refuse a target the arm is at
     assert fake.control_mode == 1
     assert fake.kp == ROBOT_KP * 2
-    sent = len(fake.joint_requests)
+    sent = len(fake.servo_requests)
     await asyncio.sleep(0.05)
-    assert len(fake.joint_requests) == sent  # the follow task is gone
-    assert fake.joint_requests[-1].joint_positions[0] == pytest.approx(0.3)  # the last command is the pushed pose
+    assert len(fake.servo_requests) == sent  # the follow task is gone
+    assert fake.servo_requests[-1].joint_positions[0] == pytest.approx(0.3)  # the last command is the pushed pose
+
+
+async def test_manual_mode_needs_servo_control(fake, monkeypatch):
+    monkeypatch.setattr(servo, "supported", lambda: False)
+    a = make(arm.G2LeftArm)
+    assert not (await a.get_properties()).support_manual_mode
+    with pytest.raises(NotSupportedError):
+        await a.set_manual_mode(True)
+    assert fake.control_mode == 1
 
 
 async def test_manual_mode_enable_failure_returns_to_position_mode(fake, monkeypatch):
@@ -556,7 +568,7 @@ async def test_manual_mode_ends_when_controller_leaves_impedance(fake):
     assert not await a.get_manual_mode()
     assert a._manual_task is None
     assert fake.cleared == ["mode3"]  # the controller chose the mode; we don't switch it again
-    await a.move_to_joint_positions(JointPositions(values=[0] * 7))  # moves work again
+    await a.move_to_joint_positions(JointPositions(values=[0.1] + [0] * 6))  # moves work again
 
 
 async def test_close_leaves_manual_mode(fake):
@@ -591,7 +603,7 @@ async def test_manual_mode_reenable_after_cancelled_leave_restarts_follow(fake, 
     fake.stuck_joint = fake_gdk.ARM_L[0]
     fake.joints[fake_gdk.ARM_L[0]] = 0.3
     await asyncio.sleep(0.05)
-    assert fake.joint_requests[-1].joint_positions[0] == pytest.approx(0.3)
+    assert fake.servo_requests[-1].joint_positions[0] == pytest.approx(0.3)
     fake.stuck_joint = None
     await a.set_manual_mode(False)
     await asyncio.sleep(0.25)  # the cancelled slow call's worker thread finishes inside the test
@@ -616,10 +628,10 @@ async def test_manual_mode_overlapping_enable_and_disable_leave_no_follow_task(f
     await asyncio.sleep(0.05)
     if await a.get_manual_mode():
         await a.set_manual_mode(False)
-    sent = len(fake.joint_requests)
+    sent = len(fake.servo_requests)
     fake.joints[fake_gdk.ARM_L[0]] += 0.3
     await asyncio.sleep(0.05)
-    assert len(fake.joint_requests) == sent
+    assert len(fake.servo_requests) == sent
 
 
 async def test_manual_mode_cancelled_enable_restores_robot(fake, monkeypatch):

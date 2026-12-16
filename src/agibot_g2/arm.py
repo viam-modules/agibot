@@ -85,11 +85,14 @@ STREAM_START_TOLERANCE_DEGS = 3.0
 
 # Manual (freedrive) mode: joint impedance mode with low arm stiffness, and a task that checks the arm
 # every MANUAL_FOLLOW_PERIOD_S and, once it has moved more than MANUAL_FOLLOW_DEADBAND_RAD from its
-# target, commands its measured position so the impedance spring doesn't pull it back.
+# target, servoes to its measured position so the impedance spring doesn't pull it back. (Not
+# joint_control_request: it plans from where the joints are and refuses a target they're already at.)
+# The deadband must exceed the arm's sag under gravity at manual stiffness (G2-Genie's left arm sagged
+# about 0.6° at the default kp), or following the sag lets the arm creep down.
 # The GDK's lowest recommended joint stiffness (N·m/rad), joints 1..7.
 DEFAULT_MANUAL_KP = (50.0, 50.0, 50.0, 60.0, 30.0, 30.0, 30.0)
 MANUAL_FOLLOW_PERIOD_S = 0.1
-MANUAL_FOLLOW_DEADBAND_RAD = math.radians(0.5)
+MANUAL_FOLLOW_DEADBAND_RAD = math.radians(2.0)
 POSITION_MODE = 1
 JOINT_IMPEDANCE_MODE = 3
 # The control mode is robot-wide: _manual_groups holds the GDK control groups (arms) in manual mode,
@@ -242,7 +245,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
 
     async def get_properties(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> Arm.Properties:
         return Arm.Properties(
-            support_manual_mode=self.MANUAL_GROUP is not None and not self.read_only,
+            support_manual_mode=self.MANUAL_GROUP is not None and not self.read_only and servo.supported(),
             support_cartesian_commands=False,
         )
 
@@ -259,6 +262,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
             raise NotSupportedError(f"{self.name}: the G2's GDK can only make the arms compliant")
         if self.read_only:
             raise PermissionError(f"{self.name} is read_only")
+        if not servo.supported():
+            raise NotSupportedError("manual mode needs Robot.joint_servo_control, which this GDK lacks")
         if group in _manual_groups and self._manual_task is not None:
             return
         # End any move: it sees the new move id at its next step and gives up the move lock.
@@ -314,15 +319,13 @@ class G2JointGroup(Arm, EasyResource, register=False):
         return True
 
     async def _follow_manual(self) -> None:
-        """Command the measured position, so the arm stays wherever it is pushed."""
-        zeros = [0.0] * len(self.joint_names)
+        """Servo to the measured position, so the arm stays wherever it is pushed."""
         try:
             while True:
                 await asyncio.sleep(MANUAL_FOLLOW_PERIOD_S)
                 current = await self._positions_rad()
-                # The GDK rejects a target the arm is already at, so only send when it has been moved.
                 if self._off_target(current):
-                    await self._send(current, zeros)
+                    await self._servo_to(current)
                     self._manual_target = current
         except asyncio.CancelledError:
             raise
@@ -377,9 +380,12 @@ class G2JointGroup(Arm, EasyResource, register=False):
         return any(abs(c - t) > MANUAL_FOLLOW_DEADBAND_RAD for c, t in zip(current, self._manual_target))
 
     async def _hold(self) -> None:
-        current = await self._positions_rad()
-        if self._off_target(current):
-            await self._send(current, [0.0] * len(self.joint_names))
+        # Always: within the deadband the arm can still be up to 2° from the last target, and restoring
+        # its stiffness would pull it there.
+        await self._servo_to(await self._positions_rad())
+
+    async def _servo_to(self, targets_rad: Sequence[float]) -> None:
+        await gdk.run(lambda: servo.send(self.joint_names, targets_rad))
 
     # --- motion ---
 
@@ -582,8 +588,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
                     self._moving = False
                     if not ok:
                         try:
-                            current = await self._positions_rad()
-                            await gdk.run(lambda: servo.send(self.joint_names, current))
+                            await self._servo_to(await self._positions_rad())
                         except Exception as e:  # noqa: BLE001
                             LOGGER.warning("%s: could not hold after a failed streamed move: %s", self.name, e)
 

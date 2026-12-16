@@ -156,5 +156,5 @@ The JSON is written after every step, so `--from` resumes a session.
 ## Dependency
 
 Teaching uses arm manual mode from `docs/superpowers/specs/2026-12-16-g2-arm-manual-mode-design.md`.
-Its on-robot check, which confirms the follow loop's 0.5° deadband against the real GDK, must pass
+Its on-robot check, which confirms the servo follow loop on the real GDK, must pass
 before `teach`.
