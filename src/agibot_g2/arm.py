@@ -95,11 +95,13 @@ JOINT_IMPEDANCE_MODE = 3
 # restore when it leaves), guarded by one lock so the mode switches in order.
 _manual_groups: Dict[int, List[float]] = {}
 _manual_lock = asyncio.Lock()
+_robot_kp: Dict[int, List[float]] = {}
 
 
 def reset_for_tests() -> None:
     global _manual_lock
     _manual_groups.clear()
+    _robot_kp.clear()
     _manual_lock = asyncio.Lock()
 
 
@@ -265,6 +267,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
             n = len(DEFAULT_MANUAL_KP)
             saved = [float(gdk.get(i, "kp")) for i in (await _robot_call("get_joint_impedance"))[group * n : (group + 1) * n]]
             self._manual_target = await self._positions_rad()
+            # The first stiffness seen is the robot's own; a later read may still be the low manual value.
+            saved = _robot_kp.setdefault(group, saved)
             first = not _manual_groups
             try:
                 if first:

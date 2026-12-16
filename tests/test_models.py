@@ -594,6 +594,19 @@ async def test_manual_mode_reenable_after_cancelled_leave_restarts_follow(fake, 
     assert fake.joint_requests[-1].joint_positions[0] == pytest.approx(0.3)
     fake.stuck_joint = None
     await a.set_manual_mode(False)
+    await asyncio.sleep(0.25)  # the cancelled slow call's worker thread finishes inside the test
+
+
+async def test_manual_mode_restores_robot_stiffness_after_controller_left(fake):
+    a = make(arm.G2LeftArm)
+    await a.set_manual_mode(True)
+    fake.control_mode = 1
+    assert not await a.get_manual_mode()
+    assert fake.kp[:7] == LOW_KP  # the restore was refused outside mode 3
+    await a.set_manual_mode(True)
+    await a.set_manual_mode(False)
+    assert fake.kp == ROBOT_KP * 2
+    assert fake.control_mode == 1
 
 
 async def test_manual_mode_overlapping_enable_and_disable_leave_no_follow_task(fake, monkeypatch):
