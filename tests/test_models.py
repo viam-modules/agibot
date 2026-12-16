@@ -182,7 +182,10 @@ _RDK_QUAT_TO_OV = [
 
 @pytest.mark.parametrize("q,want", _RDK_QUAT_TO_OV)
 def test_quat_to_ov_matches_rdk(q, want):
-    assert quat_to_ov(q) == pytest.approx(want, abs=1e-6)
+    got = quat_to_ov(q)
+    assert got[:3] == pytest.approx(want[:3], abs=1e-6)
+    # quat_to_ov is the SDK's spatialmath (Rust); near the poles its theta and the RDK's (Go) differ by ~0.001 degrees.
+    assert got[3] == pytest.approx(want[3], abs=0.01)
 
 
 def test_quat_to_ov_heading_steady_while_nearly_upright():
@@ -193,7 +196,7 @@ def test_quat_to_ov_heading_steady_while_nearly_upright():
         for lon_deg in range(-180, 180, 30):
             lon = math.radians(lon_deg)
             q = _quat_mul(_quat_mul(_rz(lon), _ry(math.radians(tilt_deg))), _rz(heading - lon))
-            assert quat_to_ov(q)[3] == pytest.approx(25, abs=1e-6)
+            assert quat_to_ov(q)[3] == pytest.approx(25, abs=0.01)  # the scrambled heading was off by tens of degrees
 
 
 def test_matrix_to_quat_matches_axis_angle():
