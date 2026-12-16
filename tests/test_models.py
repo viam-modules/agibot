@@ -549,6 +549,53 @@ async def test_manual_mode_enable_failure_returns_to_position_mode(fake, monkeyp
     assert not await a.get_manual_mode()
 
 
+async def test_manual_mode_ends_when_controller_leaves_impedance(fake):
+    a = make(arm.G2LeftArm)
+    await a.set_manual_mode(True)
+    fake.control_mode = 1  # e.g. collision detection tripped it back to position control
+    assert not await a.get_manual_mode()
+    assert a._manual_task is None
+    assert fake.cleared == ["mode3"]  # the controller chose the mode; we don't switch it again
+    await a.move_to_joint_positions(JointPositions(values=[0] * 7))  # moves work again
+
+
+async def test_close_leaves_manual_mode(fake):
+    a = make(arm.G2LeftArm)
+    await a.set_manual_mode(True)
+    await a.close()
+    assert fake.control_mode == 1
+    assert fake.kp == ROBOT_KP * 2
+    await a.close()  # idempotent
+
+
+async def test_manual_mode_reenable_after_cancelled_leave_restarts_follow(fake, monkeypatch):
+    monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
+    a = make(arm.G2LeftArm)
+    await a.set_manual_mode(True)
+    original = fake_gdk.Robot.set_joint_impedance
+
+    def slow(self, impedances, control_group):
+        time.sleep(0.2)
+        return original(self, impedances, control_group)
+
+    monkeypatch.setattr(fake_gdk.Robot, "set_joint_impedance", slow)
+    task = asyncio.create_task(a.set_manual_mode(False))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    monkeypatch.undo()
+    monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
+    await a.set_manual_mode(True)
+    assert a._manual_task is not None
+    fake.stuck_joint = fake_gdk.ARM_L[0]
+    fake.joints[fake_gdk.ARM_L[0]] = 0.3
+    await asyncio.sleep(0.05)
+    assert fake.joint_requests[-1].joint_positions[0] == pytest.approx(0.3)
+    fake.stuck_joint = None
+    await a.set_manual_mode(False)
+
+
 async def test_manual_mode_overlapping_enable_and_disable_leave_no_follow_task(fake, monkeypatch):
     monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
     a = make(arm.G2LeftArm)

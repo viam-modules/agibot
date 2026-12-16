@@ -251,16 +251,20 @@ class G2JointGroup(Arm, EasyResource, register=False):
             raise NotSupportedError(f"{self.name}: the G2's GDK can only make the arms compliant")
         if self.read_only:
             raise PermissionError(f"{self.name} is read_only")
-        if group in _manual_groups:
+        if group in _manual_groups and self._manual_task is not None:
             return
         # End any move: it sees the new move id at its next step and gives up the move lock.
         self._move_id += 1
         self._moving = False
         async with self._move_lock, _manual_lock:
-            if group in _manual_groups:  # an overlapping enable got here first
+            if group in _manual_groups:  # an overlapping enable got here first, or a leave was cancelled
+                if self._manual_task is None:
+                    self._manual_target = await self._positions_rad()
+                    self._manual_task = asyncio.create_task(self._follow_manual())
                 return
             n = len(DEFAULT_MANUAL_KP)
             saved = [float(gdk.get(i, "kp")) for i in (await _robot_call("get_joint_impedance"))[group * n : (group + 1) * n]]
+            self._manual_target = await self._positions_rad()
             first = not _manual_groups
             try:
                 if first:
@@ -279,11 +283,17 @@ class G2JointGroup(Arm, EasyResource, register=False):
                         LOGGER.warning("%s: could not return to position mode: %s", self.name, e)
                 raise
             _manual_groups[group] = saved
-            self._manual_target = await self._positions_rad()
             self._manual_task = asyncio.create_task(self._follow_manual())
 
     async def get_manual_mode(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> bool:
-        return self._in_manual()
+        if not self._in_manual():
+            return False
+        mode = gdk.get(await _robot_call("get_motion_control_status"), "control_mode")
+        if mode is not None and int(mode) != JOINT_IMPEDANCE_MODE:
+            LOGGER.warning("%s: the controller left joint impedance mode (now %s); manual mode is off", self.name, mode)
+            await self._leave_manual(controller_left=True)
+            return False
+        return True
 
     async def _follow_manual(self) -> None:
         """Command the measured position, so the arm stays wherever it is pushed."""
@@ -307,8 +317,13 @@ class G2JointGroup(Arm, EasyResource, register=False):
             except Exception as e2:  # noqa: BLE001
                 LOGGER.warning("%s: %s", self.name, e2)
 
-    async def _leave_manual(self) -> None:
-        """Hold where the arm is, restore its stiffness, and return to position mode if it was the last arm."""
+    async def _leave_manual(self, *, controller_left: bool = False) -> None:
+        """Hold where the arm is, restore its stiffness, and return to position mode if it was the last arm.
+
+        controller_left: the controller already left joint impedance mode on its own, so skip the hold and
+        the mode change, only try to restore the stiffness (it may refuse outside mode 3), and log errors
+        instead of raising them.
+        """
         async with _manual_lock:
             task, self._manual_task = self._manual_task, None
             if task is not None and task is not asyncio.current_task():
@@ -318,14 +333,14 @@ class G2JointGroup(Arm, EasyResource, register=False):
             saved = _manual_groups.get(group) if group is not None else None
             if saved is None:
                 return
-            steps = [
-                ("hold", lambda: self._hold()),
+            steps = [] if controller_left else [("hold", lambda: self._hold())]
+            steps.append(
                 (
                     "restore stiffness",
                     lambda: _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in saved], group),
-                ),
-            ]
-            if all(g == group for g in _manual_groups):
+                )
+            )
+            if not controller_left and all(g == group for g in _manual_groups):
                 steps.append(("position mode", lambda: _robot_call("set_control_mode", POSITION_MODE)))
             errors = []
             for what, step in steps:
@@ -338,7 +353,10 @@ class G2JointGroup(Arm, EasyResource, register=False):
             _manual_groups.pop(group, None)
             self._manual_target = None
             if errors:
-                raise RuntimeError(f"{self.name} left manual mode with errors: " + "; ".join(errors))
+                msg = f"{self.name} left manual mode with errors: " + "; ".join(errors)
+                if not controller_left:
+                    raise RuntimeError(msg)
+                LOGGER.warning(msg)
 
     def _off_target(self, current: List[float]) -> bool:
         target = self._manual_target
@@ -633,6 +651,13 @@ class G2JointGroup(Arm, EasyResource, register=False):
         # Hold where we are now.
         current = await self._positions_rad()
         await self._send(current, [0.0] * len(current))
+
+    async def close(self):
+        # Never leave an arm compliant after a reconfigure or shutdown.
+        try:
+            await self._leave_manual()
+        except Exception as e:  # noqa: BLE001
+            LOGGER.warning("%s: %s", self.name, e)
 
     async def do_command(self, command: Mapping[str, ValueTypes], *, timeout: Optional[float] = None, **kwargs) -> Mapping[str, ValueTypes]:
         cmd = command.get("command")
