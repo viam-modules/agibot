@@ -511,6 +511,8 @@ async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
     assert await a.get_manual_mode()
     assert fake.control_mode == 3
     assert fake.kp == LOW_KP + ROBOT_KP
+    await asyncio.sleep(0.05)
+    assert fake.joint_requests == []  # a still arm gets no commands
     # Someone pushes joint 1 and holds it there (a stuck joint ignores commands, like a hand would):
     # the follow task makes the pushed pose the target.
     fake.stuck_joint = fake_gdk.ARM_L[0]
@@ -524,6 +526,7 @@ async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
         await a.move_to_joint_positions(JointPositions(values=[0] * 7))
     await a.stop()  # stop is not a way out of manual mode
     assert await a.get_manual_mode()
+    fake.stuck_joint = None
     await a.set_manual_mode(False)
     assert not await a.get_manual_mode()
     assert fake.control_mode == 1
@@ -531,7 +534,32 @@ async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
     sent = len(fake.joint_requests)
     await asyncio.sleep(0.05)
     assert len(fake.joint_requests) == sent  # the follow task is gone
-    assert fake.joints[fake_gdk.ARM_L[0]] == pytest.approx(0.3)  # held where it was left
+    assert fake.joint_requests[-1].joint_positions[0] == pytest.approx(0.3)  # the last command is the pushed pose
+
+
+async def test_manual_mode_enable_failure_returns_to_position_mode(fake, monkeypatch):
+    def refuse(self, impedances, control_group):
+        raise RuntimeError("SetJointImpedance failed")
+
+    monkeypatch.setattr(fake_gdk.Robot, "set_joint_impedance", refuse)
+    a = make(arm.G2LeftArm)
+    with pytest.raises(RuntimeError, match="SetJointImpedance"):
+        await a.set_manual_mode(True)
+    assert fake.control_mode == 1
+    assert not await a.get_manual_mode()
+
+
+async def test_overlapping_enable_and_disable_leave_no_follow_task(fake, monkeypatch):
+    monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
+    a = make(arm.G2LeftArm)
+    await asyncio.gather(a.set_manual_mode(True), a.set_manual_mode(False))
+    await asyncio.sleep(0.05)
+    if await a.get_manual_mode():
+        await a.set_manual_mode(False)
+    sent = len(fake.joint_requests)
+    fake.joints[fake_gdk.ARM_L[0]] += 0.3
+    await asyncio.sleep(0.05)
+    assert len(fake.joint_requests) == sent
 
 
 async def test_arm_manual_mode_kp_setting(fake):
