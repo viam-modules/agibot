@@ -262,18 +262,24 @@ class G2JointGroup(Arm, EasyResource, register=False):
             n = len(DEFAULT_MANUAL_KP)
             saved = [float(gdk.get(i, "kp")) for i in (await _robot_call("get_joint_impedance"))[group * n : (group + 1) * n]]
             first = not _manual_groups
-            if first:
-                await _robot_call("set_control_mode", JOINT_IMPEDANCE_MODE)
             try:
+                if first:
+                    await _robot_call("set_control_mode", JOINT_IMPEDANCE_MODE)
                 await _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in self.manual_kp], group)
             except BaseException:
+                # Put the robot back as it was (best effort), then report the original error.
+                try:
+                    await _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in saved], group)
+                except Exception as e:  # noqa: BLE001
+                    LOGGER.warning("%s: could not restore stiffness: %s", self.name, e)
                 if first:
                     try:
                         await _robot_call("set_control_mode", POSITION_MODE)
-                    except Exception as e:  # noqa: BLE001 - the first error is the one to report
+                    except Exception as e:  # noqa: BLE001
                         LOGGER.warning("%s: could not return to position mode: %s", self.name, e)
                 raise
             _manual_groups[group] = saved
+            self._manual_target = await self._positions_rad()
             self._manual_task = asyncio.create_task(self._follow_manual())
 
     async def get_manual_mode(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> bool:
@@ -283,7 +289,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
         """Command the measured position, so the arm stays wherever it is pushed."""
         zeros = [0.0] * len(self.joint_names)
         try:
-            self._manual_target = await self._positions_rad()
+            if self._manual_target is None:
+                self._manual_target = await self._positions_rad()
             while True:
                 await asyncio.sleep(MANUAL_FOLLOW_PERIOD_S)
                 current = await self._positions_rad()
@@ -321,14 +328,15 @@ class G2JointGroup(Arm, EasyResource, register=False):
             if all(g == group for g in _manual_groups):
                 steps.append(("position mode", lambda: _robot_call("set_control_mode", POSITION_MODE)))
             errors = []
-            try:
-                for what, step in steps:
-                    try:
-                        await step()
-                    except Exception as e:  # noqa: BLE001 - every step runs; errors are reported together
-                        errors.append(f"{what}: {e}")
-            finally:
-                _manual_groups.pop(group, None)
+            for what, step in steps:
+                try:
+                    await step()
+                except asyncio.CancelledError:
+                    raise  # still in manual mode: a later set_manual_mode(False) retries
+                except Exception as e:  # noqa: BLE001 - every step runs; errors are reported together
+                    errors.append(f"{what}: {e}")
+            _manual_groups.pop(group, None)
+            self._manual_target = None
             if errors:
                 raise RuntimeError(f"{self.name} left manual mode with errors: " + "; ".join(errors))
 
@@ -337,6 +345,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
         return target is None or any(abs(c - t) > MANUAL_FOLLOW_DEADBAND_RAD for c, t in zip(current, target))
 
     async def _hold(self) -> None:
+        if self._manual_target is None:
+            return  # nothing was followed: the arm is at its last setpoint
         current = await self._positions_rad()
         if self._off_target(current):
             await self._send(current, [0.0] * len(self.joint_names))

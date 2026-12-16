@@ -549,7 +549,7 @@ async def test_manual_mode_enable_failure_returns_to_position_mode(fake, monkeyp
     assert not await a.get_manual_mode()
 
 
-async def test_overlapping_enable_and_disable_leave_no_follow_task(fake, monkeypatch):
+async def test_manual_mode_overlapping_enable_and_disable_leave_no_follow_task(fake, monkeypatch):
     monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
     a = make(arm.G2LeftArm)
     await asyncio.gather(a.set_manual_mode(True), a.set_manual_mode(False))
@@ -560,6 +560,26 @@ async def test_overlapping_enable_and_disable_leave_no_follow_task(fake, monkeyp
     fake.joints[fake_gdk.ARM_L[0]] += 0.3
     await asyncio.sleep(0.05)
     assert len(fake.joint_requests) == sent
+
+
+async def test_manual_mode_cancelled_enable_restores_robot(fake, monkeypatch):
+    original = fake_gdk.Robot.set_joint_impedance
+
+    def slow(self, impedances, control_group):
+        result = original(self, impedances, control_group)
+        time.sleep(0.2)
+        return result
+
+    monkeypatch.setattr(fake_gdk.Robot, "set_joint_impedance", slow)
+    a = make(arm.G2LeftArm)
+    task = asyncio.create_task(a.set_manual_mode(True))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fake.control_mode == 1
+    assert fake.kp == ROBOT_KP * 2
+    assert not await a.get_manual_mode()
 
 
 async def test_arm_manual_mode_kp_setting(fake):
