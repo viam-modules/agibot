@@ -54,15 +54,19 @@ arm's stiffness to `manual_mode_kp` with `Robot.set_joint_impedance`. Every 100 
 and, once you've moved it more than 0.5° from the last target, commands its measured position, so it
 stays where you leave it (the GDK rejects a target the arm is already at). Moves are refused until
 you turn it off; `stop` doesn't turn it off. Turning it off holds the arm where it is, restores the
-first stiffness the module saw for that arm, and switches back to position mode (1) once neither arm
+first stiffness the module saw for that arm since it started, and switches back to position mode (1) once neither arm
 is in manual mode. Closing the component (a reconfigure or shutdown) turns it off too.
 
 - The control mode is robot-wide. While either arm is in manual mode, the other arm, the head and
   the waist are in joint impedance mode too, at their own stiffness; they still take moves.
 - Keep collision detection off (`Robot.set_collision_detection_config`). When on, pushing the arm
-  trips it back to position mode; `get_manual_mode` then reports `false` and cleans up. When the
+  trips it back to position mode; `get_manual_mode` then reports `false` and cleans up (the cleanup
+  happens when `get_manual_mode` is called). When the
   controller leaves joint impedance mode on its own, it can't take the normal stiffness back outside
   mode 3, so the arm stays soft in joint impedance mode until the next manual mode cycle.
+- If the module stops without closing (a crash or a kill) while an arm is in manual mode, the robot
+  stays in joint impedance mode at manual stiffness. Reboot the robot, or set the control mode back
+  to 1, before moving it.
 - Set the payload of a gripper or tool (`Robot.set_payload`), or the arm drifts in impedance mode.
 - Mode, stiffness, payload and collision settings reset when the robot reboots.
 

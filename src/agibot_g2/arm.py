@@ -10,7 +10,7 @@ import math
 import os
 import time
 import uuid
-from typing import Any, AsyncIterator, ClassVar, Dict, List, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, ClassVar, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from google.protobuf import json_format
 from typing_extensions import Self
@@ -83,17 +83,19 @@ STREAM_CHECK_PERIOD_S = 0.05
 STREAM_MAX_LAG_DEGS = 10.0
 STREAM_START_TOLERANCE_DEGS = 3.0
 
-# Manual (freedrive) mode: joint impedance mode with low arm stiffness, and a task that commands the
-# arm's measured position every MANUAL_FOLLOW_PERIOD_S so the impedance spring doesn't pull it back.
+# Manual (freedrive) mode: joint impedance mode with low arm stiffness, and a task that checks the arm
+# every MANUAL_FOLLOW_PERIOD_S and, once it has moved more than MANUAL_FOLLOW_DEADBAND_RAD from its
+# target, commands its measured position so the impedance spring doesn't pull it back.
 # The GDK's lowest recommended joint stiffness (N·m/rad), joints 1..7.
 DEFAULT_MANUAL_KP = (50.0, 50.0, 50.0, 60.0, 30.0, 30.0, 30.0)
 MANUAL_FOLLOW_PERIOD_S = 0.1
 MANUAL_FOLLOW_DEADBAND_RAD = math.radians(0.5)
 POSITION_MODE = 1
 JOINT_IMPEDANCE_MODE = 3
-# The control mode is robot-wide: the arms in manual mode (GDK control group -> the stiffness to
-# restore when it leaves), guarded by one lock so the mode switches in order.
-_manual_groups: Dict[int, List[float]] = {}
+# The control mode is robot-wide: _manual_groups holds the GDK control groups (arms) in manual mode,
+# guarded by one lock so the mode switches in order. _robot_kp holds each arm's own stiffness, the first
+# one the module saw for that group, which is what leaving manual mode restores.
+_manual_groups: Set[int] = set()
 _manual_lock = asyncio.Lock()
 _robot_kp: Dict[int, List[float]] = {}
 
@@ -103,6 +105,10 @@ def reset_for_tests() -> None:
     _manual_groups.clear()
     _robot_kp.clear()
     _manual_lock = asyncio.Lock()
+
+
+async def _set_kp(kps: Sequence[float], group: int) -> None:
+    await _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in kps], group)
 
 
 async def _robot_call(method: str, *args: Any) -> Any:
@@ -264,20 +270,28 @@ class G2JointGroup(Arm, EasyResource, register=False):
                     self._manual_target = await self._positions_rad()
                     self._manual_task = asyncio.create_task(self._follow_manual())
                 return
-            n = len(DEFAULT_MANUAL_KP)
-            saved = [float(gdk.get(i, "kp")) for i in (await _robot_call("get_joint_impedance"))[group * n : (group + 1) * n]]
+            if group not in _robot_kp:
+                # Read once: a later read may still be the low manual value (the controller left mode 3).
+                n = len(DEFAULT_MANUAL_KP)
+                kps = [float(gdk.get(i, "kp")) for i in (await _robot_call("get_joint_impedance"))[group * n : (group + 1) * n]]
+                if all(k <= m for k, m in zip(kps, self.manual_kp)):
+                    LOGGER.warning(
+                        "%s: the arm's stiffness already looks like manual mode's (e.g. after a module crash in manual mode); "
+                        "it will be restored as the arm's normal stiffness. Reboot the robot, or set the control mode to 1 "
+                        "and restore stiffness first.",
+                        self.name,
+                    )
+                _robot_kp[group] = kps
             self._manual_target = await self._positions_rad()
-            # The first stiffness seen is the robot's own; a later read may still be the low manual value.
-            saved = _robot_kp.setdefault(group, saved)
             first = not _manual_groups
             try:
                 if first:
                     await _robot_call("set_control_mode", JOINT_IMPEDANCE_MODE)
-                await _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in self.manual_kp], group)
+                await _set_kp(self.manual_kp, group)
             except BaseException:
                 # Put the robot back as it was (best effort), then report the original error.
                 try:
-                    await _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in saved], group)
+                    await _set_kp(_robot_kp[group], group)
                 except Exception as e:  # noqa: BLE001
                     LOGGER.warning("%s: could not restore stiffness: %s", self.name, e)
                 if first:
@@ -286,7 +300,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
                     except Exception as e:  # noqa: BLE001
                         LOGGER.warning("%s: could not return to position mode: %s", self.name, e)
                 raise
-            _manual_groups[group] = saved
+            _manual_groups.add(group)
             self._manual_task = asyncio.create_task(self._follow_manual())
 
     async def get_manual_mode(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> bool:
@@ -303,8 +317,6 @@ class G2JointGroup(Arm, EasyResource, register=False):
         """Command the measured position, so the arm stays wherever it is pushed."""
         zeros = [0.0] * len(self.joint_names)
         try:
-            if self._manual_target is None:
-                self._manual_target = await self._positions_rad()
             while True:
                 await asyncio.sleep(MANUAL_FOLLOW_PERIOD_S)
                 current = await self._positions_rad()
@@ -334,14 +346,13 @@ class G2JointGroup(Arm, EasyResource, register=False):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             group = self.MANUAL_GROUP
-            saved = _manual_groups.get(group) if group is not None else None
-            if saved is None:
+            if group is None or group not in _manual_groups:
                 return
             steps = [] if controller_left else [("hold", lambda: self._hold())]
             steps.append(
                 (
                     "restore stiffness",
-                    lambda: _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in saved], group),
+                    lambda: _set_kp(_robot_kp[group], group),
                 )
             )
             if not controller_left and all(g == group for g in _manual_groups):
@@ -354,7 +365,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
                     raise  # still in manual mode: a later set_manual_mode(False) retries
                 except Exception as e:  # noqa: BLE001 - every step runs; errors are reported together
                     errors.append(f"{what}: {e}")
-            _manual_groups.pop(group, None)
+            _manual_groups.discard(group)
             self._manual_target = None
             if errors:
                 msg = f"{self.name} left manual mode with errors: " + "; ".join(errors)
@@ -363,12 +374,9 @@ class G2JointGroup(Arm, EasyResource, register=False):
                 LOGGER.warning(msg)
 
     def _off_target(self, current: List[float]) -> bool:
-        target = self._manual_target
-        return target is None or any(abs(c - t) > MANUAL_FOLLOW_DEADBAND_RAD for c, t in zip(current, target))
+        return any(abs(c - t) > MANUAL_FOLLOW_DEADBAND_RAD for c, t in zip(current, self._manual_target))
 
     async def _hold(self) -> None:
-        if self._manual_target is None:
-            return  # nothing was followed: the arm is at its last setpoint
         current = await self._positions_rad()
         if self._off_target(current):
             await self._send(current, [0.0] * len(self.joint_names))
