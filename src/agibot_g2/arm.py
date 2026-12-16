@@ -415,6 +415,11 @@ class G2JointGroup(Arm, EasyResource, register=False):
         self._aim_manual(target)
 
     def _aim_manual(self, target: List[float]) -> None:
+        # Clamped: a joint pushed against its end stop reads past its limit, and the GDK refuses a
+        # servo target out of range ("Param idx26_arm_l_joint6 value is out of range").
+        target = [
+            min(max(v, j.lower), j.upper) if j.lower is not None and j.upper is not None else v for v, j in zip(target, self.chain.movable)
+        ]
         self._manual_target = target
         if self._manual_track is not None:
             self._manual_track.points = [(0.0, list(target))]

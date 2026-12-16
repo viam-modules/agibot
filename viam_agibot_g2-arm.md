@@ -54,7 +54,8 @@ arm's stiffness to `manual_mode_kp` with `Robot.set_joint_impedance`, while the 
 at 100 Hz with `Robot.joint_servo_control`. At rest the target stays put until you push the arm more
 than 2° from it; from then on the target follows the arm every 20 ms, so it moves smoothly, until the
 arm has been still for half a second. It stays where you leave it, and the 2° deadband, larger than
-the arm's sag under gravity at manual stiffness, keeps it from creeping down. It needs a GDK with
+the arm's sag under gravity at manual stiffness, keeps it from creeping down. Targets are clamped
+to the joint limits, so pushing a joint against its end stop is fine. It needs a GDK with
 `joint_servo_control`; without one the arms report manual mode unsupported. Moves are refused until
 you turn it off; `stop` doesn't turn it off. Turning it off holds the arm where it is, restores the
 first stiffness the module saw for that arm since it started, and switches back to position mode (1) once neither arm

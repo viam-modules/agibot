@@ -563,6 +563,21 @@ async def test_manual_mode_follows_small_moves_until_the_arm_settles(fake, monke
     await a.set_manual_mode(False)
 
 
+async def test_manual_mode_clamps_targets_to_joint_limits(fake, monkeypatch):
+    monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
+    a = make(arm.G2LeftArm)
+    upper = a.chain.movable[5].upper
+    await a.set_manual_mode(True)
+    # Joint 6 pushed against its end stop reads past its limit; the GDK refuses that as a target.
+    fake.stuck_joint = fake_gdk.ARM_L[5]
+    fake.joints[fake_gdk.ARM_L[5]] = upper + 0.01
+    await asyncio.sleep(0.05)
+    assert left_targets(fake)[-1][5] == pytest.approx(upper)
+    assert await a.get_manual_mode()
+    fake.stuck_joint = None
+    await a.set_manual_mode(False)
+
+
 async def test_manual_mode_needs_servo_control(fake, monkeypatch):
     monkeypatch.setattr(servo, "supported", lambda: False)
     a = make(arm.G2LeftArm)
