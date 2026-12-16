@@ -23,8 +23,13 @@ The three head fisheyes deliver frames only when the robot publishes them. AgiBo
 `/home/agi/app/conf/deploy/camera_copilot/thor_camera_conf.json`, and its stock file lists only the
 stereo pair, the RealSense and the gripper cameras. To publish the fisheyes, copy the `cam32`,
 `cam34` and `cam36` entries (which AgiBot's `camera_box` profile has) into that file with
-`"publish": true`, then restart `camera_copilot`. It does not stop on SIGTERM, so stop it with
-SIGKILL; the launcher starts it again. An AgiBot software update may replace the file.
+`"publish": true`, then restart AgiBot's `camera_service` and then `camera_copilot`, in that order.
+Restarting `camera_copilot` alone can leave it receiving no frames, so every camera, not just the
+fisheyes, returns "Failed to get latest image". Stop `camera_service` with SIGTERM, wait for the
+launcher to start it again, then stop `camera_copilot` with SIGKILL (it ignores SIGTERM); the
+launcher restarts it too. Stop only those two processes, by PID, and never run a second
+`launcher`. Check `/home/agi/app/logs/cosine_runner.log.INFO.*`: each camera's "Frames processed"
+should climb at about 30 fps. An AgiBot software update may replace the file.
 
 `get_images` returns every stream of the camera (filter with `filter_source_names`): JPEG for color
 (JPEG and PNG from the robot pass through unchanged) and Viam raw depth (`image/vnd.viam.dep`,
