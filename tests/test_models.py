@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 from PIL import Image
 from viam.components.arm import JointPositions
+from viam.errors import NotSupportedError
 from viam.media.video import CameraMimeType, ViamImage
 from viam.proto.app.robot import ComponentConfig
 from viam.resource.registry import Registry
@@ -493,6 +494,87 @@ async def test_read_only_body(fake):
     with pytest.raises(PermissionError):
         await b.move_to_joint_positions(JointPositions(values=[0] * 5))
     assert len((await b.get_joint_positions()).values) == 5
+
+
+# --- manual mode ---
+
+LOW_KP = [50.0, 50.0, 50.0, 60.0, 30.0, 30.0, 30.0]
+ROBOT_KP = [400.0, 400.0, 400.0, 500.0, 200.0, 200.0, 200.0]
+
+
+async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
+    monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
+    a = make(arm.G2LeftArm)
+    assert (await a.get_properties()).support_manual_mode
+    assert not await a.get_manual_mode()
+    await a.set_manual_mode(True)
+    assert await a.get_manual_mode()
+    assert fake.control_mode == 3
+    assert fake.kp == LOW_KP + ROBOT_KP
+    # Someone pushes joint 1 and holds it there (a stuck joint ignores commands, like a hand would):
+    # the follow task makes the pushed pose the target.
+    fake.stuck_joint = fake_gdk.ARM_L[0]
+    fake.joints[fake_gdk.ARM_L[0]] = 0.3
+    await asyncio.sleep(0.05)
+    req = fake.joint_requests[-1]
+    assert req.joint_names == fake_gdk.ARM_L
+    assert req.joint_positions[0] == pytest.approx(0.3)
+    assert req.joint_velocities == [0.0] * 7
+    with pytest.raises(RuntimeError, match="manual mode"):
+        await a.move_to_joint_positions(JointPositions(values=[0] * 7))
+    await a.stop()  # stop is not a way out of manual mode
+    assert await a.get_manual_mode()
+    await a.set_manual_mode(False)
+    assert not await a.get_manual_mode()
+    assert fake.control_mode == 1
+    assert fake.kp == ROBOT_KP * 2
+    sent = len(fake.joint_requests)
+    await asyncio.sleep(0.05)
+    assert len(fake.joint_requests) == sent  # the follow task is gone
+    assert fake.joints[fake_gdk.ARM_L[0]] == pytest.approx(0.3)  # held where it was left
+
+
+async def test_arm_manual_mode_kp_setting(fake):
+    a = make(arm.G2RightArm, manual_mode_kp=[100] * 7)
+    await a.set_manual_mode(True)
+    assert fake.kp == ROBOT_KP + [100.0] * 7
+    await a.set_manual_mode(False)
+    for bad in ([100] * 6, [100] * 6 + [0], "soft"):
+        with pytest.raises(ValueError, match="manual_mode_kp"):
+            arm.G2RightArm.validate_config(cfg(manual_mode_kp=bad))
+
+
+@pytest.mark.parametrize("cls", [arm.G2Head, arm.G2Body])
+async def test_head_and_body_have_no_manual_mode(fake, cls):
+    m = make(cls)
+    assert not (await m.get_properties()).support_manual_mode
+    with pytest.raises(NotSupportedError):
+        await m.set_manual_mode(True)
+    await m.set_manual_mode(False)  # nothing to leave
+    assert not await m.get_manual_mode()
+    assert fake.cleared == []
+
+
+async def test_read_only_arm_has_no_manual_mode(fake):
+    a = make(arm.G2LeftArm, read_only=True)
+    assert not (await a.get_properties()).support_manual_mode
+    with pytest.raises(PermissionError):
+        await a.set_manual_mode(True)
+
+
+async def test_position_mode_returns_after_last_arm_leaves_manual(fake):
+    left, right = make(arm.G2LeftArm), make(arm.G2RightArm)
+    await left.set_manual_mode(True)
+    await left.set_manual_mode(True)  # already on: nothing more happens
+    await right.set_manual_mode(True)
+    assert fake.kp == LOW_KP * 2
+    await left.set_manual_mode(False)
+    assert fake.control_mode == 3
+    assert fake.kp == ROBOT_KP + LOW_KP
+    await right.set_manual_mode(False)
+    assert fake.control_mode == 1
+    assert fake.kp == ROBOT_KP * 2
+    assert fake.cleared == ["mode3", "mode1"]
 
 
 # --- grippers ---

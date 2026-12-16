@@ -83,6 +83,31 @@ STREAM_CHECK_PERIOD_S = 0.05
 STREAM_MAX_LAG_DEGS = 10.0
 STREAM_START_TOLERANCE_DEGS = 3.0
 
+# Manual (freedrive) mode: joint impedance mode with low arm stiffness, and a task that commands the
+# arm's measured position every MANUAL_FOLLOW_PERIOD_S so the impedance spring doesn't pull it back.
+# The GDK's lowest recommended joint stiffness (N·m/rad), joints 1..7.
+DEFAULT_MANUAL_KP = (50.0, 50.0, 50.0, 60.0, 30.0, 30.0, 30.0)
+MANUAL_FOLLOW_PERIOD_S = 0.1
+POSITION_MODE = 1
+JOINT_IMPEDANCE_MODE = 3
+# The control mode is robot-wide: the arms in manual mode (GDK control group -> the stiffness to
+# restore when it leaves), guarded by one lock so the mode switches in order.
+_manual_groups: Dict[int, List[float]] = {}
+_manual_lock = asyncio.Lock()
+
+
+def reset_for_tests() -> None:
+    global _manual_lock
+    _manual_groups.clear()
+    _manual_lock = asyncio.Lock()
+
+
+async def _robot_call(method: str, *args: Any) -> Any:
+    result = await gdk.call(gdk.motion_interface(), method, *args)
+    if isinstance(result, int) and result != 0:
+        raise RuntimeError(f"{method} failed ({result})")
+    return result
+
 
 class G2JointGroup(Arm, EasyResource, register=False):
     """Shared implementation; subclasses set MODEL and KINEMATICS."""
@@ -90,6 +115,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
     MODEL: ClassVar[Any] = "viam:agibot:g2-joint-group"
     KINEMATICS: ClassVar[str] = ""
     READ_ONLY_DEFAULT: ClassVar[bool] = False
+    # GDK joint impedance control group (0 left arm, 1 right arm); None: no manual mode.
+    MANUAL_GROUP: ClassVar[Optional[int]] = None
 
     def __init__(self, name: str):
         super().__init__(name)
@@ -106,6 +133,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
         self._move_id = 0
         self._track: Optional[servo.Track] = None
         self._move_lock = asyncio.Lock()
+        self.manual_kp: List[float] = list(DEFAULT_MANUAL_KP)
+        self._manual_task: Optional[asyncio.Task] = None
 
     @classmethod
     def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> Self:
@@ -123,6 +152,10 @@ class G2JointGroup(Arm, EasyResource, register=False):
         for key in ("speed_degs_per_sec", "tolerance_degs", "move_timeout_sec"):
             if key in attrs and (not isinstance(attrs[key], (int, float)) or attrs[key] <= 0):
                 raise ValueError(f"{key} must be a positive number")
+        if "manual_mode_kp" in attrs:
+            kp = attrs["manual_mode_kp"]
+            if not isinstance(kp, list) or len(kp) != len(DEFAULT_MANUAL_KP) or not all(isinstance(k, (int, float)) and k > 0 for k in kp):
+                raise ValueError(f"manual_mode_kp must be a list of {len(DEFAULT_MANUAL_KP)} positive numbers")
         return [], []
 
     def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]):
@@ -138,6 +171,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
         self.tolerance_degs = float(attrs.get("tolerance_degs", DEFAULT_TOLERANCE_DEGS))
         self.move_timeout_s = float(attrs.get("move_timeout_sec", 30.0))
         self.read_only = bool(attrs.get("read_only", self.READ_ONLY_DEFAULT))
+        self.manual_kp = [float(k) for k in attrs.get("manual_mode_kp") or DEFAULT_MANUAL_KP]
 
     # --- state ---
 
@@ -197,13 +231,98 @@ class G2JointGroup(Arm, EasyResource, register=False):
         return self._models
 
     async def get_properties(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> Arm.Properties:
-        return Arm.Properties(support_manual_mode=False, support_cartesian_commands=False)
+        return Arm.Properties(
+            support_manual_mode=self.MANUAL_GROUP is not None and not self.read_only,
+            support_cartesian_commands=False,
+        )
+
+    def _in_manual(self) -> bool:
+        return self.MANUAL_GROUP is not None and self.MANUAL_GROUP in _manual_groups
 
     async def set_manual_mode(self, enabled: bool, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs):
-        raise NotImplementedError("the G2 has no software manual (teach) mode in the GDK")
+        """Freedrive: joint impedance mode, low stiffness, and the arm's own position as its target."""
+        if not enabled:
+            await self._leave_manual()
+            return
+        group = self.MANUAL_GROUP
+        if group is None:
+            raise NotSupportedError(f"{self.name}: the G2's GDK can only make the arms compliant")
+        if self.read_only:
+            raise PermissionError(f"{self.name} is read_only")
+        if group in _manual_groups:
+            return
+        # End any move: it sees the new move id at its next step and gives up the move lock.
+        self._move_id += 1
+        self._moving = False
+        async with self._move_lock, _manual_lock:
+            if group in _manual_groups:  # an overlapping enable got here first
+                return
+            n = len(DEFAULT_MANUAL_KP)
+            saved = [float(gdk.get(i, "kp")) for i in (await _robot_call("get_joint_impedance"))[group * n : (group + 1) * n]]
+            first = not _manual_groups
+            if first:
+                await _robot_call("set_control_mode", JOINT_IMPEDANCE_MODE)
+            try:
+                await _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in self.manual_kp], group)
+            except Exception:
+                if first:
+                    try:
+                        await _robot_call("set_control_mode", POSITION_MODE)
+                    except Exception as e:  # noqa: BLE001 - the first error is the one to report
+                        LOGGER.warning("%s: could not return to position mode: %s", self.name, e)
+                raise
+            _manual_groups[group] = saved
+            self._manual_task = asyncio.create_task(self._follow_manual())
 
     async def get_manual_mode(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> bool:
-        return False
+        return self._in_manual()
+
+    async def _follow_manual(self) -> None:
+        """Command the measured position, so the arm stays wherever it is pushed."""
+        zeros = [0.0] * len(self.joint_names)
+        try:
+            while True:
+                await self._send(await self._positions_rad(), zeros)
+                await asyncio.sleep(MANUAL_FOLLOW_PERIOD_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - logged; the arm leaves manual mode
+            LOGGER.warning("%s: manual mode follow failed, leaving manual mode: %s", self.name, e)
+            try:
+                await self._leave_manual()
+            except Exception as e2:  # noqa: BLE001
+                LOGGER.warning("%s: %s", self.name, e2)
+
+    async def _leave_manual(self) -> None:
+        """Hold where the arm is, restore its stiffness, and return to position mode if it was the last arm."""
+        task, self._manual_task = self._manual_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with _manual_lock:
+            saved = _manual_groups.pop(self.MANUAL_GROUP, None) if self.MANUAL_GROUP is not None else None
+            if saved is None:
+                return
+            steps = [
+                ("hold", lambda: self._hold()),
+                (
+                    "restore stiffness",
+                    lambda: _robot_call("set_joint_impedance", [gdk.sdk().Impedance(kp=k) for k in saved], self.MANUAL_GROUP),
+                ),
+            ]
+            if not _manual_groups:
+                steps.append(("position mode", lambda: _robot_call("set_control_mode", POSITION_MODE)))
+            errors = []
+            for what, step in steps:
+                try:
+                    await step()
+                except Exception as e:  # noqa: BLE001 - every step runs; errors are reported together
+                    errors.append(f"{what}: {e}")
+            if errors:
+                raise RuntimeError(f"{self.name} left manual mode with errors: " + "; ".join(errors))
+
+    async def _hold(self) -> None:
+        await self._send(await self._positions_rad(), [0.0] * len(self.joint_names))
 
     # --- motion ---
 
@@ -271,6 +390,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
     async def _move_to(self, targets_rad: List[float], speeds_rad: List[float]) -> None:
         if self.read_only:
             raise PermissionError(f"{self.name} is read_only")
+        if self._in_manual():
+            raise RuntimeError(f"{self.name} is in manual mode; call set_manual_mode(false) first")
         if len(targets_rad) != len(self.joint_names):
             raise ValueError(f"expected {len(self.joint_names)} joint positions, got {len(targets_rad)}")
         targets_rad = self._check_limits(targets_rad)
@@ -346,6 +467,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
             raise PermissionError(f"{self.name} is read_only")
         if not servo.supported():
             raise NotSupportedError("streamed moves need Robot.joint_servo_control, which this GDK lacks")
+        if self._in_manual():
+            raise RuntimeError(f"{self.name} is in manual mode; call set_manual_mode(false) first")
         n = len(self.joint_names)
         points: servo.Points = []
         events: asyncio.Queue = asyncio.Queue()
@@ -495,11 +618,13 @@ class G2JointGroup(Arm, EasyResource, register=False):
 class G2LeftArm(G2JointGroup):
     MODEL = "viam:agibot:g2-left-arm"
     KINEMATICS = "g2_left_arm.urdf"
+    MANUAL_GROUP = 0
 
 
 class G2RightArm(G2JointGroup):
     MODEL = "viam:agibot:g2-right-arm"
     KINEMATICS = "g2_right_arm.urdf"
+    MANUAL_GROUP = 1
 
 
 class G2Head(G2JointGroup):
