@@ -59,17 +59,25 @@ return False.
 
 ### Follow task
 
-Every `MANUAL_FOLLOW_PERIOD_S` (0.1 s): read this arm's joints and, once they are more than
-`MANUAL_FOLLOW_DEADBAND_RAD` (2°) from the last target, servo to them with `servo.send`
-(`Robot.joint_servo_control`). This keeps the impedance spring from pulling the arm back. An error is
-logged and ends manual mode for that arm. Manual mode needs `servo.supported()`; without it the arms
-report it unsupported.
+The arm's target streams on `servo.LOOP` (`Robot.joint_servo_control` at 100 Hz) from just before
+the mode switch until just after leaving manual mode. Every `MANUAL_FOLLOW_PERIOD_S` (20 ms) the task
+reads this arm's joints. At rest the target stays until they are more than `MANUAL_FOLLOW_DEADBAND_RAD`
+(2°) from it; then the target follows the joints every period until they have moved slower than
+`MANUAL_STILL_RAD_S` (5°/s) for `MANUAL_SETTLE_S` (0.5 s). This keeps the impedance spring from
+pulling the arm back without the sawtooth a deadband alone gives. A stream error is logged and ends
+manual mode for that arm. Manual mode needs `servo.supported()`; without it the arms report it
+unsupported.
 
 Revised after the first on-robot check: the original loop sent the measured position through
 `_send` (`joint_control_request`), which plans from where the joints are and so refused every target
 with "filter positions size must be larger than 1". Servo control takes a position directly. The
 deadband went from 0.5° to 2° because the left arm sagged about 0.6° under gravity at the default
 manual stiffness; a deadband below the sag would follow it and let the arm creep down.
+
+Revised after the second on-robot check: lone servo targets sent only when the arm moved made pushing
+it jerky (the spring built up for 2°, then let go), and when manual mode ended the arm slid back
+part of the way toward its pre-manual pose: with no stream running, the controller fell back to an
+older target (our best reading; the next check confirms it). The target now streams continuously, and the follow has two stages.
 
 ### Other methods
 

@@ -502,6 +502,11 @@ LOW_KP = [50.0, 50.0, 50.0, 60.0, 30.0, 30.0, 30.0]
 ROBOT_KP = [400.0, 400.0, 400.0, 500.0, 200.0, 200.0, 200.0]
 
 
+def left_targets(fake):
+    """Left arm targets the servo stream has sent, oldest first."""
+    return [list(r.joint_positions) for r in fake.servo_requests if list(r.joint_names) == fake_gdk.ARM_L]
+
+
 async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
     monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
     a = make(arm.G2LeftArm)
@@ -511,19 +516,18 @@ async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
     assert await a.get_manual_mode()
     assert fake.control_mode == 3
     assert fake.kp == LOW_KP + ROBOT_KP
-    # A still arm, or one sagging a little under gravity at low stiffness, gets no commands:
-    # following the sag would let the arm creep down.
+    # The arm's own position streams as its target. A sag under gravity smaller than the deadband
+    # doesn't move it: following the sag would let the arm creep down.
     fake.joints[fake_gdk.ARM_L[1]] = math.radians(1)
     await asyncio.sleep(0.05)
-    assert fake.servo_requests == []
+    assert left_targets(fake)
+    assert all(t == [0.0] * 7 for t in left_targets(fake))
     # Someone pushes joint 1 and holds it there (a stuck joint ignores commands, like a hand would):
-    # the follow task servoes to the pushed pose.
+    # the target follows to the pushed pose.
     fake.stuck_joint = fake_gdk.ARM_L[0]
     fake.joints[fake_gdk.ARM_L[0]] = 0.3
     await asyncio.sleep(0.05)
-    req = fake.servo_requests[-1]
-    assert req.joint_names == fake_gdk.ARM_L
-    assert req.joint_positions[0] == pytest.approx(0.3)
+    assert left_targets(fake)[-1][0] == pytest.approx(0.3)
     with pytest.raises(RuntimeError, match="manual mode"):
         await a.move_to_joint_positions(JointPositions(values=[0] * 7))
     await a.stop()  # stop is not a way out of manual mode
@@ -536,8 +540,27 @@ async def test_arm_manual_mode_follows_and_restores(fake, monkeypatch):
     assert fake.kp == ROBOT_KP * 2
     sent = len(fake.servo_requests)
     await asyncio.sleep(0.05)
-    assert len(fake.servo_requests) == sent  # the follow task is gone
-    assert fake.servo_requests[-1].joint_positions[0] == pytest.approx(0.3)  # the last command is the pushed pose
+    assert len(fake.servo_requests) == sent  # the stream has ended
+    assert left_targets(fake)[-1][0] == pytest.approx(0.3)  # the last target is the pushed pose
+
+
+async def test_manual_mode_follows_small_moves_until_the_arm_settles(fake, monkeypatch):
+    monkeypatch.setattr(arm, "MANUAL_FOLLOW_PERIOD_S", 0.01)
+    monkeypatch.setattr(arm, "MANUAL_SETTLE_S", 0.05)
+    a = make(arm.G2LeftArm)
+    await a.set_manual_mode(True)
+    fake.stuck_joint = fake_gdk.ARM_L[0]
+    fake.joints[fake_gdk.ARM_L[0]] = 0.3  # past the deadband: following starts
+    await asyncio.sleep(0.03)
+    fake.joints[fake_gdk.ARM_L[0]] = 0.31  # a small move while following is followed too
+    await asyncio.sleep(0.03)
+    assert left_targets(fake)[-1][0] == pytest.approx(0.31)
+    await asyncio.sleep(0.15)  # still for longer than MANUAL_SETTLE_S: back to the deadband
+    fake.joints[fake_gdk.ARM_L[0]] = 0.32
+    await asyncio.sleep(0.05)
+    assert left_targets(fake)[-1][0] == pytest.approx(0.31)
+    fake.stuck_joint = None
+    await a.set_manual_mode(False)
 
 
 async def test_manual_mode_needs_servo_control(fake, monkeypatch):

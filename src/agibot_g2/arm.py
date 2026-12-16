@@ -83,16 +83,22 @@ STREAM_CHECK_PERIOD_S = 0.05
 STREAM_MAX_LAG_DEGS = 10.0
 STREAM_START_TOLERANCE_DEGS = 3.0
 
-# Manual (freedrive) mode: joint impedance mode with low arm stiffness, and a task that checks the arm
-# every MANUAL_FOLLOW_PERIOD_S and, once it has moved more than MANUAL_FOLLOW_DEADBAND_RAD from its
-# target, servoes to its measured position so the impedance spring doesn't pull it back. (Not
-# joint_control_request: it plans from where the joints are and refuses a target they're already at.)
+# Manual (freedrive) mode: joint impedance mode with low arm stiffness. The arm's target streams on the
+# servo loop for as long as it's in manual mode (the GDK wants servo targets at 100 Hz; a lone target
+# lapses, and the arm drifted back toward an old one when its stiffness came back). A task reads the
+# arm every MANUAL_FOLLOW_PERIOD_S. At rest the target stays put until the arm is pushed more than
+# MANUAL_FOLLOW_DEADBAND_RAD from it; then the target follows the arm every period, so it moves
+# smoothly, until the arm has moved slower than MANUAL_STILL_RAD_S for MANUAL_SETTLE_S.
 # The deadband must exceed the arm's sag under gravity at manual stiffness (G2-Genie's left arm sagged
 # about 0.6° at the default kp), or following the sag lets the arm creep down.
 # The GDK's lowest recommended joint stiffness (N·m/rad), joints 1..7.
 DEFAULT_MANUAL_KP = (50.0, 50.0, 50.0, 60.0, 30.0, 30.0, 30.0)
-MANUAL_FOLLOW_PERIOD_S = 0.1
+MANUAL_FOLLOW_PERIOD_S = 0.02
 MANUAL_FOLLOW_DEADBAND_RAD = math.radians(2.0)
+MANUAL_STILL_RAD_S = math.radians(5.0)
+MANUAL_SETTLE_S = 0.5
+# How long the stream runs on after the hold, and after leaving manual mode, so the controller takes it.
+MANUAL_STREAM_TAIL_S = 0.05
 POSITION_MODE = 1
 JOINT_IMPEDANCE_MODE = 3
 # The control mode is robot-wide: _manual_groups holds the GDK control groups (arms) in manual mode,
@@ -148,6 +154,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
         self.manual_kp: List[float] = list(DEFAULT_MANUAL_KP)
         self._manual_task: Optional[asyncio.Task] = None
         self._manual_target: Optional[List[float]] = None
+        self._manual_track: Optional[servo.Track] = None
 
     @classmethod
     def new(cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]) -> Self:
@@ -272,7 +279,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
         async with self._move_lock, _manual_lock:
             if group in _manual_groups:  # an overlapping enable got here first, or a leave was cancelled
                 if self._manual_task is None:
-                    self._manual_target = await self._positions_rad()
+                    self._stream_manual(await self._positions_rad())
                     self._manual_task = asyncio.create_task(self._follow_manual())
                 return
             if group not in _robot_kp:
@@ -287,7 +294,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
                         self.name,
                     )
                 _robot_kp[group] = kps
-            self._manual_target = await self._positions_rad()
+            # Stream the arm's own position before it goes soft, so it has a target from the start.
+            self._stream_manual(await self._positions_rad())
             first = not _manual_groups
             try:
                 if first:
@@ -304,6 +312,7 @@ class G2JointGroup(Arm, EasyResource, register=False):
                         await _robot_call("set_control_mode", POSITION_MODE)
                     except Exception as e:  # noqa: BLE001
                         LOGGER.warning("%s: could not return to position mode: %s", self.name, e)
+                self._end_manual_stream()
                 raise
             _manual_groups.add(group)
             self._manual_task = asyncio.create_task(self._follow_manual())
@@ -319,14 +328,25 @@ class G2JointGroup(Arm, EasyResource, register=False):
         return True
 
     async def _follow_manual(self) -> None:
-        """Servo to the measured position, so the arm stays wherever it is pushed."""
+        """Move the streamed target with the arm, so it stays wherever it is pushed."""
+        following = False
+        still_s = 0.0
         try:
             while True:
                 await asyncio.sleep(MANUAL_FOLLOW_PERIOD_S)
+                track = self._manual_track
+                if track is None or track.error is not None:
+                    raise RuntimeError(f"joint servo control failed: {track.error if track else 'no stream'}")
                 current = await self._positions_rad()
-                if self._off_target(current):
-                    await self._servo_to(current)
-                    self._manual_target = current
+                if not following:
+                    if not self._off_target(current):
+                        continue
+                    following, still_s = True, 0.0
+                else:
+                    step = max(abs(c - t) for c, t in zip(current, self._manual_target))
+                    still_s = still_s + MANUAL_FOLLOW_PERIOD_S if step < MANUAL_STILL_RAD_S * MANUAL_FOLLOW_PERIOD_S else 0.0
+                    following = still_s < MANUAL_SETTLE_S
+                self._aim_manual(current)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - logged; the arm leaves manual mode
@@ -368,6 +388,9 @@ class G2JointGroup(Arm, EasyResource, register=False):
                     raise  # still in manual mode: a later set_manual_mode(False) retries
                 except Exception as e:  # noqa: BLE001 - every step runs; errors are reported together
                     errors.append(f"{what}: {e}")
+            # Stream a little longer, so the controller takes the target in its new mode, then stop.
+            await asyncio.sleep(MANUAL_STREAM_TAIL_S)
+            self._end_manual_stream()
             _manual_groups.discard(group)
             self._manual_target = None
             if errors:
@@ -380,12 +403,26 @@ class G2JointGroup(Arm, EasyResource, register=False):
         return any(abs(c - t) > MANUAL_FOLLOW_DEADBAND_RAD for c, t in zip(current, self._manual_target))
 
     async def _hold(self) -> None:
-        # Always: within the deadband the arm can still be up to 2° from the last target, and restoring
-        # its stiffness would pull it there.
-        await self._servo_to(await self._positions_rad())
+        # Always: within the deadband the arm can still be up to 2° from the target, and restoring its
+        # stiffness would pull it there. Wait for the stream to send the new target.
+        self._aim_manual(await self._positions_rad())
+        await asyncio.sleep(MANUAL_STREAM_TAIL_S)
 
-    async def _servo_to(self, targets_rad: Sequence[float]) -> None:
-        await gdk.run(lambda: servo.send(self.joint_names, targets_rad))
+    def _stream_manual(self, target: List[float]) -> None:
+        if self._manual_track is None:
+            self._manual_track = servo.Track(self.joint_names, [(0.0, list(target))])
+            servo.LOOP.add(self._manual_track)
+        self._aim_manual(target)
+
+    def _aim_manual(self, target: List[float]) -> None:
+        self._manual_target = target
+        if self._manual_track is not None:
+            self._manual_track.points = [(0.0, list(target))]
+
+    def _end_manual_stream(self) -> None:
+        track, self._manual_track = self._manual_track, None
+        if track is not None:
+            servo.LOOP.remove(track)
 
     # --- motion ---
 
@@ -588,7 +625,8 @@ class G2JointGroup(Arm, EasyResource, register=False):
                     self._moving = False
                     if not ok:
                         try:
-                            await self._servo_to(await self._positions_rad())
+                            current = await self._positions_rad()
+                            await gdk.run(lambda: servo.send(self.joint_names, current))
                         except Exception as e:  # noqa: BLE001
                             LOGGER.warning("%s: could not hold after a failed streamed move: %s", self.name, e)
 
