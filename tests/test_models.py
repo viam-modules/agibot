@@ -22,7 +22,7 @@ from viam.proto.app.robot import ComponentConfig
 from viam.resource.registry import Registry
 from viam.utils import dict_to_struct
 
-from agibot_g2 import arm, base, camera, face, g2, gripper, kinematics, lidar, movement_sensor, power_sensor, servo
+from agibot_g2 import arm, base, camera, face, g2, gripper, kinematics, lidar, movement_sensor, power_sensor, servo, ultrasonic
 from agibot_g2 import gdk as gdk_mod
 from agibot_g2.kinematics import Chain, matrix_to_quat, quat_to_ov
 from agibot_x2 import arm as x2_arm
@@ -48,6 +48,7 @@ ALL = [
     lidar.G2Lidar,
     movement_sensor.G2MovementSensor,
     power_sensor.G2PowerSensor,
+    ultrasonic.G2Ultrasonic,
     base.G2Base,
     face.G2Face,
     g2.G2,
@@ -1412,6 +1413,24 @@ async def test_power_sensor(fake):
     assert await s.get_battery_percent() == (pytest.approx(73.0), True)
     props = await s.get_properties()
     assert props.is_battery_percent_supported and props.is_charging_supported
+
+
+async def test_ultrasonic(fake):
+    r = await make(ultrasonic.G2Ultrasonic).get_readings()
+    assert r["distance_m_0"] == pytest.approx(0.596)
+    assert r["distance_m_5"] is None  # no echo
+    assert r["min_distance_m"] == pytest.approx(0.588)
+    assert r["fault_7"] == 0 and r["timestamp_ns"] == 1797457995066797800
+
+    fake.uss_fault = 3
+    r = await make(ultrasonic.G2Ultrasonic, ids=[5, 7]).get_readings()
+    assert set(r) == {"distance_m_5", "fault_5", "distance_m_7", "fault_7", "min_distance_m", "timestamp_ns"}
+    assert r["distance_m_7"] is None and r["fault_7"] == 3
+    assert r["min_distance_m"] is None
+
+    for bad in ([], [-1], [1.5], ["2"], 3):
+        with pytest.raises(ValueError, match="ids must be"):
+            ultrasonic.G2Ultrasonic.validate_config(cfg(ids=bad))
 
 
 async def test_power_sensor_serves_battery_rpcs():
