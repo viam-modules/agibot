@@ -200,8 +200,9 @@ class G2Gripper(Gripper, EasyResource, register=False):
         self, percent_open: float, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs
     ):
         """0.0 = closed_position (where grab goes), 1.0 = open_position (where open goes)."""
-        p = min(1.0, max(0.0, float(percent_open)))
-        await self._move(self.closed_position + p * (self.open_position - self.closed_position))
+        if not 0.0 <= percent_open <= 1.0:
+            raise ValueError("percent_open must be between 0 (closed) and 1 (open)")
+        await self._move(self.closed_position + percent_open * (self.open_position - self.closed_position))
 
     async def get_percent_open(self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs) -> float:
         rad = await self._joint_rad()

@@ -38,7 +38,7 @@ hand is moving, so a second move waits for the first to settle.
 
 ## Percent open
 
-`SetPercentOpen` and `GetPercentOpen` are supported: 0.0 is `closed_position` (where `grab` goes) and 1.0 is `open_position` (where `open` goes). `SetPercentOpen` waits like `open` and `grab`; a new target or `stop` ends the move in flight.
+`SetPercentOpen` and `GetPercentOpen` are supported: 0.0 is `closed_position` (where `grab` goes) and 1.0 is `open_position` (where `open` goes); `SetPercentOpen` rejects a value outside 0.0..1.0. `SetPercentOpen` waits like `open` and `grab`; a new target or `stop` ends the move in flight.
 
 ## DoCommand
 

@@ -776,10 +776,11 @@ async def test_gripper_percent_open_mapping(fake):
         await g.set_percent_open(p)
         assert fake.ee_moves[-1][1] == [pytest.approx(gripper.omnipicker_joint(position))]
         assert not await g.is_moving()
-    await g.set_percent_open(1.5)  # out of range targets clamp
-    assert fake.ee_moves[-1][1] == [pytest.approx(gripper.omnipicker_joint(0.2))]
-    await g.set_percent_open(-1.0)
-    assert fake.ee_moves[-1][1] == [pytest.approx(gripper.omnipicker_joint(0.8))]
+    sent = len(fake.ee_moves)
+    for bad in (-0.1, 1.5, float("nan")):
+        with pytest.raises(ValueError):
+            await g.set_percent_open(bad)
+    assert len(fake.ee_moves) == sent
     fake.gripper_position = gripper.omnipicker_joint(0.5)
     assert await g.get_percent_open() == pytest.approx(0.5)
     fake.gripper_position = gripper.OMNIPICKER_OPEN_RAD  # past open_position
