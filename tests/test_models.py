@@ -49,6 +49,7 @@ ALL = [
     movement_sensor.G2MovementSensor,
     power_sensor.G2PowerSensor,
     ultrasonic.G2Ultrasonic,
+    ultrasonic.G2UltrasonicCamera,
     base.G2Base,
     face.G2Face,
     g2.G2,
@@ -1415,22 +1416,26 @@ async def test_power_sensor(fake):
     assert props.is_battery_percent_supported and props.is_charging_supported
 
 
-async def test_ultrasonic(fake):
-    r = await make(ultrasonic.G2Ultrasonic).get_readings()
-    assert r["distance_m_0"] == pytest.approx(0.596)
-    assert r["distance_m_5"] is None  # no echo
-    assert r["min_distance_m"] == pytest.approx(0.588)
-    assert r["fault_7"] == 0 and r["timestamp_ns"] == 1797457995066797800
-
+async def test_ultrasonic_sensor(fake):
+    assert await make(ultrasonic.G2Ultrasonic, id=0).get_readings() == {"distance": pytest.approx(0.596), "fault": 0}
+    assert await make(ultrasonic.G2Ultrasonic, id=5).get_readings() == {"distance": None, "fault": 0}  # no echo
     fake.uss_fault = 3
-    r = await make(ultrasonic.G2Ultrasonic, ids=[5, 7]).get_readings()
-    assert set(r) == {"distance_m_5", "fault_5", "distance_m_7", "fault_7", "min_distance_m", "timestamp_ns"}
-    assert r["distance_m_7"] is None and r["fault_7"] == 3
-    assert r["min_distance_m"] is None
+    assert await make(ultrasonic.G2Ultrasonic, id=7).get_readings() == {"distance": None, "fault": 3}
+    with pytest.raises(ValueError, match="no ultrasonic radar with id 9"):
+        await make(ultrasonic.G2Ultrasonic, id=9).get_readings()
+    for bad in ({}, {"id": -1}, {"id": 1.5}, {"id": "2"}, {"id": True}):
+        with pytest.raises(ValueError, match="id must be"):
+            ultrasonic.G2Ultrasonic.validate_config(cfg(**bad))
 
-    for bad in ([], [-1], [1.5], ["2"], 3):
-        with pytest.raises(ValueError, match="ids must be"):
-            ultrasonic.G2Ultrasonic.validate_config(cfg(ids=bad))
+
+async def test_ultrasonic_camera_is_one_point_out_along_z(fake):
+    cam = make(ultrasonic.G2UltrasonicCamera, id=0)
+    data, mime = await cam.get_point_cloud()
+    assert mime == CameraMimeType.PCD
+    assert _pcd_xyz(data) == [(0.0, 0.0, 0.596)]
+    data, _ = await make(ultrasonic.G2UltrasonicCamera, id=5).get_point_cloud()
+    assert b"POINTS 0\n" in data and _pcd_xyz(data) == []
+    assert (await cam.get_properties()).supports_pcd
 
 
 async def test_power_sensor_serves_battery_rpcs():
