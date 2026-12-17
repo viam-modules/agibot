@@ -14,6 +14,9 @@ whether something is held. That's a guess: closing on nothing also pushes hard (
 22 on the omnipicker, against about 1 when open), so the gripper is holding something when its
 effort is at least `holding_effort` and it stopped more than `closed_tolerance` short of closed.
 
+The two grippers move one after the other: the controller drops one hand's command while the other
+hand is moving, so a second move waits for the first to settle.
+
 ## Configuration
 
 ```json
