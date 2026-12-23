@@ -1,11 +1,13 @@
 # Module agibot
 
-Viam module for AgiBot humanoids:
+Viam module for AgiBot robots:
 
 - the [AgiBot G2](https://www.agibot.com/) (Genie 02) wheeled humanoid, built on the AgiBot GDK
   ([docs](https://roboincdev.github.io/d1-max-sdk-documentation/gdk/index.html)); see [AgiBot G2](#agibot-g2)
 - the [AgiBot X2](https://x2-aimdk.agibot.com/en/latest/about_agibot_X2/part_name.html) walking humanoid,
   built on the X2 AimDK's ROS 2 interfaces; see [AgiBot X2](#agibot-x2)
+- the AgiBot D2 Max quadruped, built on the D2 AimDK's ROS 2 interfaces; see [AgiBot D2 Max](#agibot-d2-max).
+  Its models have not been run on a robot yet
 
 The module is written in Python because the GDK only has Python and C++ bindings (plus ROS 2), and the
 AimDK is ROS 2.
@@ -221,6 +223,102 @@ chain per model by `tools/extract_chain.py` (`make x2-kinematics`). See
 nameplate on the back of the robot's neck: `ultra` for "X2 Ultra", `ultra_n` for "X2 Ultra -N" (the
 default) and `edu` for "X2 EDU".
 
+# AgiBot D2 Max
+
+The D2 Max models use the ROS 2 interfaces of AgiBot's AimDK for the D2 Max. The robot is a quadruped
+whose feet are driven wheels: they are the `foot` joints.
+
+## Models
+
+- [`viam:agibot:d2`](viam_agibot_d2.md) - Generic component: status, motion modes, docking, lights, joint states
+- [`viam:agibot:d2-base`](viam_agibot_d2-base.md) - Walking through locomotion velocity commands
+- [`viam:agibot:d2-camera`](viam_agibot_d2-camera.md) - Front color camera, or the left, right or rear time-of-flight depth camera
+- [`viam:agibot:d2-leg`](viam_agibot_d2-leg.md) - One leg's joint angles and kinematics, read only, so the 3D scene shows the legs
+- [`viam:agibot:d2-lidar`](viam_agibot_d2-lidar.md) - Front lidar point clouds (and the flagship's rear lidar)
+- [`viam:agibot:d2-movementsensor`](viam_agibot_d2-movementsensor.md) - Torso IMU
+- [`viam:agibot:d2-odometry`](viam_agibot_d2-odometry.md) - Linear and angular velocity from the legs
+- [`viam:agibot:d2-power`](viam_agibot_d2-power.md) - Battery level, voltage, current and charging status
+
+The D2 Max comes as a Standard, with one lidar and one computer, and a flagship, with a second lidar and
+a second computer for user programs. The models are the same for both; the flagship's rear lidar is
+`"lidar": "rear"` on a second `d2-lidar`.
+
+## Where it runs
+
+The D2's AimDK is ROS 2 Humble (Ubuntu 22.04). On the Standard, viam-server runs on the robot's own
+computer (an RK3588, `10.0.1.40`), which is also the one that balances the robot, so keep what it is asked
+to do small: the front camera is served at half size by default for that reason.
+
+- The robot's `housekeeper` process holds port 8080, which is viam-server's default. Give viam-server
+  another: `"network": {"bind_address": "0.0.0.0:8090"}` in the machine's config.
+- `run.sh` sources `/opt/ros/humble/setup.bash` and, when it finds no AimDK workspace, the `aimdk_msgs`
+  the firmware ships in `/agibot/software/interface`. With those it also adds the firmware's runtime
+  libraries (`/agibot/software/aimrte/lib`) and uses the robot's DDS profile
+  (`/agibot/software/entry/cfg/ros_dds_configuration.xml`) unless `FASTRTPS_DEFAULT_PROFILES_FILE` is
+  already set. The `d2` component's `ros_graph` command shows what the module found.
+- The firmware's `aimdk_msgs` has many more messages and services than AgiBot's developer kit documents.
+  The lights, joints, odometry and cameras here use some of them.
+
+The module shares its ROS layer with the X2 models, so the ROS node is still named `viam_agibot_x2`; set
+`AIMDK_NODE_NAME` in the module's `env` to rename it.
+
+## Motion modes and safety
+
+The D2 takes walking commands only in a gait (`flat_locomotion`, `crawl_locomotion`, `stair_locomotion`,
+`charging_locomotion`). The base fails with a clear message in any other mode unless it has
+`auto_mode: true`; switch modes yourself with the `d2` component's `set_mode` command. The robot starts
+in `zero_torque`.
+
+Two things matter when it walks:
+
+- **Stopping.** AgiBot does not promise that the robot stops when velocity commands stop arriving. The
+  base sends zero velocities when it stops and when it is shut down, but a killed module sends nothing.
+- **Control.** AgiBot documents no priority between its remote and a program like this one, so keep the
+  remote in hand.
+
+## Example fragment
+
+[`d2_fragment_example.json`](d2_fragment_example.json) configures every D2 Max Standard model:
+
+```
+world
+└── base            the robot's body, midway between the hips: +Y forward, +X right, +Z up
+    ├── leg-front-left  the four legs, each drawn at its joints' angles
+    ├── leg-front-right
+    ├── leg-rear-left
+    ├── leg-rear-right
+    ├── lidar           front lidar
+    ├── camera-front    front color camera
+    ├── tof-left        time-of-flight depth cameras, each looking out and about 30° down
+    ├── tof-right
+    ├── tof-back
+    ├── imu             the torso IMU and the odometry's orientation are in the robot's own axes (+X forward)
+    └── odometry
+```
+
+A Viam base has +Y forward. The robot's own `base_link` has +X forward and +Y to the left, so every frame
+under `base` is the robot's mount turned 90° about Z: a point at (x, y, z) in `base_link` is at
+(-y, x, z) under `base`. The legs' kinematics, the IMU and the odometry's orientation are in `base_link`'s
+axes, and their frames carry the same turn. The odometry's linear velocity is the exception: it is on
+the base's axes, +Y forward and +X right, as the base's `SetVelocity` takes it.
+
+The sensor frames are one robot's factory calibration, which each D2 keeps in
+`/agibot/data/calibration_results/<serial number>/`. Robots differ by a few millimeters and fractions of
+a degree, so replace the values with your own robot's where that matters. Each calibration file holds a
+4x4 transform from the sensor to `base_link`, to be turned as above. Do not take the mounts from `/tf_static`: the docking
+program publishes those, and they put the camera and the lidar about 140 mm lower than the calibration.
+
+The base's box is the robot's trunk, and each leg is drawn as boxes for its hip, thigh, calf and wheel.
+Each camera's frame has a small box and the lidar's a small sphere, so that the 3D scene has a shape to
+draw for them. Their sizes are estimates too.
+The legs' joints are where the robot's own odometry has them, so the lengths of the legs and the
+positions of the wheels are the robot's (see [`d2-leg`](viam_agibot_d2-leg.md)). The trunk's box and
+the thickness of the legs' boxes are estimates, from where the sensors sit: AgiBot publishes no
+dimensions and the robot carries no meshes, so measure the robot before relying on them to avoid
+obstacles. `width_m` is the distance between the left and right wheels.
+
+On the flagship, add a second `d2-lidar` with `"lidar": "rear"` and its own frame.
+
 # Development
 
 ```
@@ -230,6 +328,7 @@ PATH=.venv/bin:$PATH make test lint
 
 The tests run every G2 model against `tests/fake_gdk.py`, an in-memory stand-in shaped like the
 documented `agibot_gdk` Python API, and every X2 model against `tests/fake_ros.py`, a fake ROS backend
-with a tiny simulated X2.
+with a tiny simulated X2. The D2 models run against the same backend with a simulated D2 Max
+(`tests/fake_d2.py`).
 
 `make module` builds `dist/archive.tar.gz` for the registry.
