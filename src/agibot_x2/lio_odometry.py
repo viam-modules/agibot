@@ -298,6 +298,9 @@ class X2LioOdometry(MovementSensor, EasyResource):
         params = attrs.get("params", {})
         if not isinstance(params, Mapping):
             raise ValueError("params must be an object of lio parameters")
+        # some values crash the estimator at its first sweep, so they are refused here
+        if lio.available():
+            lio.check_params({**X2_PARAMS, **{str(k): float(v) for k, v in params.items()}})
         return [], []
 
     def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]):

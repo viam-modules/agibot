@@ -2,7 +2,8 @@
 // serves every Python version on a platform.
 //
 //   void* lio_new();                          parameters at their defaults
-//   int   lio_set(h, name, value);            a numeric or boolean parameter by name; 0 if unknown
+//   int   lio_set(h, name, value);            a numeric or boolean parameter by name; 0 if unknown,
+//                                             -1 if the estimator cannot run with the value
 //   void  lio_set_mount(h, which, T[16]);     "lidar" or "imu": 4x4 row-major base_link <- sensor
 //   int   lio_start(h);                       build the estimator from the parameters; 0 on error
 //   void  lio_add_imu(h, t, gyro[3], accel[3])
@@ -14,6 +15,7 @@
 //
 // Calls on one handle must not overlap; the Python side holds a lock.
 
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -83,6 +85,19 @@ const std::map<std::string, std::function<void(lio::Params&, double)>>& setters(
   return table;
 }
 
+// The smallest values the estimator can run with. Under these it does not give a worse
+// estimate, it crashes: the submap takes the top of a heap of k distances, the covariances
+// read the first of k neighbours, and the imu buffer is popped until it is this short.
+// One neighbour does not crash, but it divides by k - 1.
+const std::map<std::string, double>& minimums() {
+  static const std::map<std::string, double> table = {{"submap_knn", 1},
+                                                      {"submap_kcv", 1},
+                                                      {"submap_kcc", 1},
+                                                      {"gicp_k_correspondences", 2},
+                                                      {"imu_buffer_size", 0}};
+  return table;
+}
+
 void pose_out(const lio::PoseOut& p, double* out) {
   out[0] = p.stamp;
   for (int i = 0; i < 3; ++i) out[1 + i] = p.p[i];
@@ -108,6 +123,9 @@ int lio_set(void* h, const char* name, double value) {
   const auto& table = setters();
   auto it = table.find(name);
   if (it == table.end()) return 0;
+  if (!std::isfinite(value)) return -1;
+  auto low = minimums().find(name);
+  if (low != minimums().end() && value < low->second) return -1;
   it->second(hd->params, value);
   return 1;
 }
@@ -140,14 +158,22 @@ int lio_start(void* h) {
 void lio_add_imu(void* h, double t, const double* gyro, const double* accel) {
   auto* hd = static_cast<Handle*>(h);
   if (!hd->lio) return;
-  hd->lio->add_imu(t, Eigen::Vector3f(gyro[0], gyro[1], gyro[2]),
-                   Eigen::Vector3f(accel[0], accel[1], accel[2]));
+  // an exception that leaves here ends the process, since the caller is ctypes
+  try {
+    hd->lio->add_imu(t, Eigen::Vector3f(gyro[0], gyro[1], gyro[2]),
+                     Eigen::Vector3f(accel[0], accel[1], accel[2]));
+  } catch (...) {
+  }
 }
 
 int lio_add_cloud(void* h, double t_first, const float* xyz, const float* rel_times, size_t n) {
   auto* hd = static_cast<Handle*>(h);
   if (!hd->lio) return 0;
-  return hd->lio->add_cloud(t_first, xyz, rel_times, n) ? 1 : 0;
+  try {
+    return hd->lio->add_cloud(t_first, xyz, rel_times, n) ? 1 : 0;
+  } catch (...) {
+    return 0;
+  }
 }
 
 void lio_pose(void* h, double* out) {

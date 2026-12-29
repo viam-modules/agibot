@@ -204,6 +204,46 @@ def test_parameters_are_checked_by_name():
     assert odo.status() == {} and odo.add_cloud(0.0, np.zeros((5, 3), np.float32)) is False
 
 
+@needs_lib
+def test_values_the_estimator_would_crash_on_are_refused():
+    for name, value in (("submap_knn", 0), ("submap_kcc", -1), ("gicp_k_correspondences", 0), ("imu_buffer_size", -1)):
+        with pytest.raises(ValueError, match=f"lio parameters out of range: {name}={value}"):
+            lio.Lio({name: value})
+    with pytest.raises(ValueError, match="lio parameters out of range: voxel_res=nan"):
+        lio.check_params({"voxel_res": float("nan")})
+    lio.check_params({"submap_knn": 1, "gicp_k_correspondences": 2})
+
+    from viam.proto.app.robot import ComponentConfig
+    from viam.utils import dict_to_struct
+
+    from agibot_x2.lio_odometry import X2LioOdometry
+
+    X2LioOdometry.validate_config(ComponentConfig(name="lio", attributes=dict_to_struct({"params": {"submap_knn": 5}})))
+    with pytest.raises(ValueError, match="out of range: submap_knn=0"):
+        X2LioOdometry.validate_config(ComponentConfig(name="lio", attributes=dict_to_struct({"params": {"submap_knn": 0}})))
+
+
+@needs_lib
+def test_a_sweep_or_a_point_whose_time_is_not_a_number_is_left_out():
+    odo = _x2()
+    _run(odo)
+    _, sweeps = _scene()
+    t_last, xyz, rel = sweeps[-1]
+    before = odo.status()
+
+    # Before these were left out, the first ended the process.
+    assert odo.add_cloud(float("nan"), xyz, rel) is False
+    assert odo.status()["skipped_stale"] == before["skipped_stale"] + 1
+    assert odo.add_cloud(t_last + 0.1, xyz, np.full_like(rel, np.nan)) is False
+    assert odo.status()["skipped_few_points"] == before["skipped_few_points"] + 1
+
+    one_bad = rel.copy()
+    one_bad[len(rel) // 2] = np.nan
+    assert odo.add_cloud(t_last + 0.1, xyz, one_bad) is True
+    assert odo.status()["raw_points"] == before["raw_points"] - 1
+    assert np.all(np.isfinite(list(odo.pose().values())))
+
+
 def test_mount_follows_nav_stacks_convention():
     # theta then pitch then roll: a lidar on its side (roll -90 deg) sees its +Y as base_link's -Z
     T = lio.mount(0.1, 0.0, 1.0, 0.0, 0.0, -math.pi / 2)

@@ -291,6 +291,13 @@ bool Lio::add_cloud(double t_first_point, const float* xyz, const float* rel_tim
   auto tic = std::chrono::steady_clock::now();
   status_.frames++;
 
+  // a sweep without a start time cannot be placed among the imu samples, and the search
+  // for them in imuMeasFromTimeRange throws on a time that is not a number
+  if (!std::isfinite(t_first_point)) {
+    status_.skipped_stale++;
+    return false;
+  }
+
   // getScanFromROS: remove NaNs, then pcl::CropBox with setNegative(true): drop
   // points inside the cube [-crop_size, crop_size]^3 around the lidar.
   original_scan_.clear();
@@ -301,6 +308,10 @@ bool Lio::add_cloud(double t_first_point, const float* xyz, const float* rel_tim
   for (size_t i = 0; i < n; i++) {
     const float x = xyz[3 * i], y = xyz[3 * i + 1], z = xyz[3 * i + 2];
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+      continue;
+    }
+    // the points are sorted by their times for the deskew, which a NaN among them breaks
+    if (rel_times && !std::isfinite(rel_times[i])) {
       continue;
     }
     if (c > 0.f && x >= -c && x <= c && y >= -c && y <= c && z >= -c && z <= c) {

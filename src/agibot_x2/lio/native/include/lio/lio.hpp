@@ -95,7 +95,8 @@
 //     itself), or not a number, is a runaway. The estimator then goes back to
 //     that checkpoint's position and biases, turned by what the gyro measured
 //     since, at rest; drops the keyframes made after it; and carries on in the
-//     same frame. Non-finite IMU samples are ignored.
+//     same frame. Non-finite IMU samples are ignored, and so are a sweep whose
+//     start time and a point whose time is not a number.
 
 #pragma once
 
@@ -187,7 +188,7 @@ struct Status {
   long registered = 0;          // clouds registered by GICP
   long skipped_no_imu = 0;      // before IMU calibration / first IMU sample
   long skipped_few_points = 0;  // <= gicp_min_num_points after filtering
-  long skipped_stale = 0;       // sweep not newer than the previous one (repeat delivery)
+  long skipped_stale = 0;       // sweep not newer than the previous one (repeat delivery), or with no start time
   long bad_time_sync = 0;       // IMU integration failed: deskew/prior fell back to last pose
   long imu_extrapolated = 0;    // sweeps whose end was past the newest IMU sample
   long imu_samples = 0;

@@ -18,7 +18,7 @@ import math
 import os
 import platform
 import threading
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -120,6 +120,27 @@ def mount(x: float = 0.0, y: float = 0.0, z: float = 0.0, theta: float = 0.0, pi
     return out
 
 
+def _set_params(lib: Any, h: Any, params: Optional[Mapping[str, float]]) -> None:
+    given = {k: float(v) for k, v in (params or {}).items()}
+    results = {k: lib.lio_set(h, k.encode(), v) for k, v in given.items()}
+    unknown = sorted(k for k, r in results.items() if r == 0)
+    if unknown:
+        raise ValueError(f"unknown lio parameters: {', '.join(unknown)}")
+    refused = sorted(k for k, r in results.items() if r < 0)
+    if refused:
+        raise ValueError(f"lio parameters out of range: {', '.join(f'{k}={given[k]:g}' for k in refused)}")
+
+
+def check_params(params: Optional[Mapping[str, float]]) -> None:
+    """Raises ValueError for a parameter the library does not know, or a value it cannot run with."""
+    lib = _load()
+    h = lib.lio_new()
+    try:
+        _set_params(lib, h, params)
+    finally:
+        lib.lio_free(h)
+
+
 class Lio:
     def __init__(
         self, params: Optional[Dict[str, float]] = None, *, lidar_mount: Optional[np.ndarray] = None, imu_mount: Optional[np.ndarray] = None
@@ -127,11 +148,12 @@ class Lio:
         self._lib = _load()
         self._lock = threading.Lock()
         self._h = self._lib.lio_new()
-        unknown = [k for k, v in (params or {}).items() if not self._lib.lio_set(self._h, k.encode(), float(v))]
-        if unknown:
+        try:
+            _set_params(self._lib, self._h, params)
+        except ValueError:
             self._lib.lio_free(self._h)
             self._h = None
-            raise ValueError(f"unknown lio parameters: {', '.join(sorted(unknown))}")
+            raise
         for which, T in (("lidar", lidar_mount), ("imu", imu_mount)):
             if T is not None:
                 arr = np.ascontiguousarray(np.asarray(T, dtype=np.float64).reshape(4, 4))
