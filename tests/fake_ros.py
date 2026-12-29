@@ -44,7 +44,11 @@ class FakeStream:
         self.topic = topic
         self.depth = depth
         self.pending = []
+        self.closed = False
         self.lock = threading.Lock()
+
+    def close(self):
+        self.closed = True
 
     def push(self, msg, received=None):
         with self.lock:
@@ -140,7 +144,7 @@ class FakeRos:
 
     def stream(self, topic, type_name, depth=100):
         st = self.streams.get(topic)
-        if st is None:
+        if st is None or st.closed:
             st = self.streams[topic] = FakeStream(topic, depth)
         return st
 

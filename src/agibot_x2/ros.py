@@ -195,6 +195,9 @@ class RclpyBackend:
         odometry needs every IMU sample). The subscriptions are on nodes no executor spins,
         like the on-demand readers: no Python runs per message, and a reader takes them in
         bulk. One per discovery context, so a topic is seen wherever it is published.
+
+        Each call subscribes again, and the subscriptions keep receiving until the
+        stream is closed (:meth:`Stream.close`), whether or not anybody takes from it.
         """
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
@@ -213,7 +216,7 @@ class RclpyBackend:
             history=HistoryPolicy.KEEP_LAST,
             depth=int(depth),
         )
-        subs = [node.create_subscription(cls, topic, lambda _msg: None, qos, raw=True) for node in nodes]
+        subs = [(node, node.create_subscription(cls, topic, lambda _msg: None, qos, raw=True)) for node in nodes]
         LOGGER.info("streaming %s (keeping up to %d messages)", topic, depth)
         return Stream(topic, cls, subs, self._deserialize)
 
@@ -321,7 +324,7 @@ class Stream:
         out: List[Tuple[Any, float]] = []
         sources = 0
         with self._lock:
-            for sub in self._subs:
+            for _node, sub in self._subs:
                 before = len(out)
                 while len(out) < limit:
                     with sub.handle:
@@ -338,6 +341,13 @@ class Stream:
         if sources > 1:
             out.sort(key=lambda m: m[1])
         return out
+
+    def close(self) -> None:
+        """Stop receiving. ``take_all`` returns nothing afterwards."""
+        with self._lock:
+            subs, self._subs = self._subs, []
+        for node, sub in subs:
+            node.destroy_subscription(sub)
 
 
 def _stamp_request(backend: Any, request: Any) -> None:

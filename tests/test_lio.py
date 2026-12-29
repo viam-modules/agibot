@@ -301,6 +301,55 @@ def test_a_cloud_message_becomes_points_and_their_times():
     np.testing.assert_allclose(times, [0.0, 0.04], atol=1e-6)
 
 
+def test_a_point_whose_time_is_not_a_number_is_left_out_of_the_cloud():
+    from agibot_x2.lio_odometry import cloud_arrays
+
+    xyz = np.arange(1, 31, dtype=np.float32).reshape(10, 3)
+    rel = np.linspace(0.0, 0.09, 10).astype(np.float32)
+    rel[4] = np.nan
+    t_first, points, times = cloud_arrays(_cloud_msg(100.0, xyz, rel))
+    assert t_first == pytest.approx(100.0)
+    np.testing.assert_array_equal(points, np.delete(xyz, 4, axis=0))
+    assert np.all(np.isfinite(times)) and times.max() == pytest.approx(0.09)
+    assert cloud_arrays(_cloud_msg(100.0, xyz, np.full(10, np.nan, np.float32))) is None
+
+
+def test_a_closed_stream_gives_its_subscriptions_back():
+    from agibot_x2 import ros
+
+    class Node:
+        def __init__(self):
+            self.destroyed = []
+
+        def destroy_subscription(self, sub):
+            self.destroyed.append(sub)
+
+    a, b = Node(), Node()
+    stream = ros.Stream("/imu", None, [(a, "sub a"), (b, "sub b")], lambda raw, cls: raw)
+    stream.close()
+    assert a.destroyed == ["sub a"] and b.destroyed == ["sub b"]
+    assert stream.take_all() == []
+    stream.close()
+    assert a.destroyed == ["sub a"]
+
+
+@needs_lib
+def test_a_sensor_that_is_configured_again_or_closed_stops_receiving(x2ros):
+    from viam.proto.app.robot import ComponentConfig
+    from viam.utils import dict_to_struct
+
+    from agibot_x2.lio_odometry import IMU_TOPIC, LIDAR_TOPIC, X2LioOdometry
+
+    cfg = ComponentConfig(name="lio", attributes=dict_to_struct({}))
+    sensor = X2LioOdometry.new(cfg, {})
+    first = [x2ros.streams[IMU_TOPIC], x2ros.streams[LIDAR_TOPIC]]
+    sensor.reconfigure(cfg, {})
+    second = [x2ros.streams[IMU_TOPIC], x2ros.streams[LIDAR_TOPIC]]
+    assert all(s.closed for s in first) and not any(s.closed for s in second)
+    asyncio.run(sensor.close())
+    assert all(s.closed for s in second)
+
+
 @needs_lib
 def test_the_movement_sensor_serves_the_estimate_fed_from_ros(x2ros):
     from viam.proto.app.robot import ComponentConfig

@@ -103,6 +103,11 @@ def cloud_arrays(msg: Any) -> Optional[Tuple[float, np.ndarray, Optional[np.ndar
     if not timed:
         return stamp, np.ascontiguousarray(xyz), None
     ts = rec[POINT_TIME_FIELD][keep].astype(np.float64)
+    # one point without a time would make the sweep's start time NaN, which the time line keeps
+    timed_points = np.isfinite(ts)
+    xyz, ts = xyz[timed_points], ts[timed_points]
+    if not len(xyz):
+        return None
     first = float(ts.min())
     # Nanoseconds after the stamp; a driver that writes absolute nanoseconds is taken as such.
     t_first = first * 1e-9 if first > 1e15 else stamp + first * 1e-9
@@ -152,6 +157,9 @@ class _Worker:
     def stop(self) -> None:
         self._stop.set()
         self._thread.join(timeout=2.0)
+        # every worker subscribes for itself, so one that is replaced has to let go of its own
+        self._imu.close()
+        self._lidar.close()
         self.odo.close()
 
     def _run(self) -> None:
