@@ -15,14 +15,14 @@ from viam.logging import getLogger
 from viam.media.video import CameraMimeType, NamedImage
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import ResourceName, ResponseMetadata
-from viam.proto.component.camera import DistortionParameters, IntrinsicParameters
+from viam.proto.component.camera import IntrinsicParameters
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.utils import ValueTypes, struct_to_dict
 
 from agibot_g2.lidar import to_pcd
 from agibot_x2 import ros
-from agibot_x2.camera import _captured_at, convert_image
+from agibot_x2.camera import _captured_at, convert_image, viam_distortion
 
 LOGGER = getLogger(__name__)
 
@@ -49,18 +49,6 @@ DOWNSCALES = (1, 2, 4)
 # On the Standard the module shares a computer with the controller that balances the robot, and
 # converting a 1920x1080 frame is the dearest thing it does. Half size is a quarter of the work.
 DOWNSCALE = 2
-
-
-def viam_distortion(model: str, d: Sequence[float]) -> Optional[DistortionParameters]:
-    """A camera info's distortion as Viam names it, or None when Viam has no such model.
-
-    viam-server fails the whole properties call on a model name it does not know. It knows
-    Brown-Conrady, which is ROS's ``plumb_bob`` (k1, k2, p1, p2, k3) with the radial terms first.
-    It has nothing for ``rational_polynomial``, the front camera's model.
-    """
-    if model == "plumb_bob" and len(d) >= 5:
-        return DistortionParameters(model="brown_conrady", parameters=[d[0], d[1], d[4], d[2], d[3]])
-    return None
 
 
 def nv12_to_rgb(data: bytes, width: int, height: int, step: int = 0, downscale: int = 1) -> np.ndarray:

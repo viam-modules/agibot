@@ -1,7 +1,10 @@
 import asyncio
 import io
+import itertools
 import math
+import os
 import struct
+import xml.etree.ElementTree as ET
 
 import fake_ros
 import numpy as np
@@ -14,7 +17,7 @@ from viam.media.video import CameraMimeType
 from viam.proto.app.robot import ComponentConfig
 from viam.utils import dict_to_struct
 
-from agibot_g2.kinematics import Chain
+from agibot_g2.kinematics import Chain, _axis_angle, _identity, _mul, _origin, _vec
 from agibot_x2 import aimdk, arm, base, camera, gripper, lidar, movement_sensor, odometry, voice, x2
 from agibot_x2.kinematics import chain_path
 
@@ -56,6 +59,68 @@ def test_arm_forward_kinematics_at_zero():
     # Arms hang down at the sides: wrist ~0.17 m outboard, below the shoulder.
     assert left[1][3] > 0.1 and right[1][3] < -0.1
     assert left[2][3] < 0.1 and abs(left[2][3] - right[2][3]) < 0.01
+
+
+X2_SOURCES = {"ultra": "v1.3.0/x2_ultra.urdf", "ultra_n": "v1.4.0/X2-Ultra.urdf"}
+
+
+def _posed_boxes(path, positions):
+    """Corners of a chain's collision boxes by link, and each link's pose, in the root frame (radians)."""
+    root = ET.parse(path).getroot()
+    poses = {root.find("link").get("name"): _identity()}
+    values = iter(positions)
+    for j in root.findall("joint"):
+        o = j.find("origin")
+        m = _mul(poses[j.find("parent").get("link")], _origin(_vec(o.get("xyz")), _vec(o.get("rpy"))))
+        if j.get("type") == "revolute":
+            m = _mul(m, _axis_angle(_vec(j.find("axis").get("xyz")), next(values)))
+        poses[j.find("child").get("link")] = m
+    boxes = {}
+    for link in root.findall("link"):
+        c = link.find("collision")
+        if c is None:
+            continue
+        o = c.find("origin")
+        m = _mul(poses[link.get("name")], _origin(_vec(o.get("xyz")), _vec(o.get("rpy"))))
+        half = [float(v) / 2 for v in c.find("geometry/box").get("size").split()]
+        boxes[link.get("name")] = [
+            [sum(m[r][k] * p[k] for k in range(3)) + m[r][3] for r in range(3)] for p in itertools.product(*[(-h, h) for h in half])
+        ]
+    return boxes, poses
+
+
+@pytest.mark.parametrize("variant", ["ultra", "ultra_n"])
+def test_chains_draw_each_link_once(variant):
+    boxed = {}
+    for part in ("left_arm", "right_arm", "waist", "head", "left_leg", "right_leg"):
+        links = ET.parse(chain_path(variant, part)).getroot().findall("link")
+        assert all(len(link.findall("collision")) <= 1 for link in links), part
+        boxed[part] = [link.get("name") for link in links if link.find("collision") is not None]
+    # The trunk is the waist's: the arms and head start at torso_link, the legs at the pelvis.
+    assert boxed["waist"] == ["pelvis", "waist_yaw_link", "waist_pitch_link", "torso_link"]
+    for part in ("left_arm", "right_arm", "head"):
+        assert len(boxed[part]) >= 2 and "torso_link" not in boxed[part], part
+    assert boxed["left_leg"] == boxed["right_leg"] == []
+
+
+@pytest.mark.parametrize("variant", ["ultra", "ultra_n"])
+@pytest.mark.parametrize("yaw, pitch", [(0, 0), (0, 5), (0, -5), (4, 0), (-4, 0)])
+def test_chest_box_stops_just_behind_the_lidar(variant, yaw, pitch):
+    # The chest lidar is flush with the shell. Something that holds a sensor can't block it, and
+    # viam-labs:nav-stack's robot_body draws the waist as one footprint, the box around its boxes
+    # seen from above: holding the lidar, it would lose the shadow the chest casts behind it. So
+    # the footprint stops just short of the lidar, and stays short while the waist leans or twists.
+    src = ET.parse(os.path.join(os.path.dirname(__file__), "..", "third_party", "agibot_x2_urdf", X2_SOURCES[variant]))
+    joint = next(j for j in src.getroot().findall("joint") if j.find("child").get("link").startswith("lidar_chest_front"))
+    assert joint.find("parent").get("link") == "torso_link"
+    boxes, poses = _posed_boxes(chain_path(variant, "waist"), [math.radians(yaw), math.radians(pitch), 0.0])
+    torso, mount = poses["torso_link"], _vec(joint.find("origin").get("xyz"))
+    lx, ly, lz = (sum(torso[r][k] * mount[k] for k in range(3)) + torso[r][3] for r in range(3))
+    xs, ys, zs = zip(*itertools.chain(*boxes.values()))
+    assert min(zs) < lz < max(zs)
+    assert not (min(xs) <= lx <= max(xs) and min(ys) <= ly <= max(ys))
+    if yaw == pitch == 0:
+        assert lx - max(xs) < 0.015 and max(ys) > 0.1 > -0.1 > min(ys)
 
 
 # --- joint states ---
@@ -295,9 +360,57 @@ async def test_camera_compressed_and_raw(x2ros):
     px = Image.open(io.BytesIO(images[0].data)).convert("RGB").getpixel((0, 0))
     assert abs(px[0] - 30) < 8 and abs(px[2] - 10) < 8
 
-    x2ros.messages[src.info] = Bag(width=4, height=2, k=[100.0, 0, 2.0, 0, 101.0, 1.0, 0, 0, 1], d=[0.1, 0.0], distortion_model="plumb_bob")
+    k = [100.0, 0, 2.0, 0, 101.0, 1.0, 0, 0, 1]
+    x2ros.messages[src.info] = Bag(width=4, height=2, k=k, d=[0.1, 0.2, 0.3, 0.4, 0.5], distortion_model="plumb_bob")
     props = await c.get_properties()
-    assert props.intrinsic_parameters.focal_y_px == 101.0 and props.distortion_parameters.model == "plumb_bob"
+    assert props.intrinsic_parameters.focal_y_px == 101.0
+    # ROS orders plumb_bob k1, k2, p1, p2, k3 and Viam's brown_conrady wants the radial terms first
+    assert props.distortion_parameters.model == "brown_conrady"
+    assert list(props.distortion_parameters.parameters) == [0.1, 0.2, 0.5, 0.3, 0.4]
+
+    # a model viam-server does not know is left out, so the call still answers with the intrinsics
+    x2ros.messages[src.info] = Bag(width=4, height=2, k=k, d=[0.1, 0.0, 0.0, 0.0], distortion_model="equidistant")
+    props = await c.get_properties()
+    assert props.intrinsic_parameters.focal_y_px == 101.0 and props.distortion_parameters.model == ""
+
+
+def _stereo_msg(sec, nanosec):
+    return Bag(format="jpeg", data=_jpeg(), header=Bag(stamp=Bag(sec=sec, nanosec=nanosec)))
+
+
+async def test_stereo_pair(x2ros):
+    left, right = camera.CAMERAS["stereo_left"], camera.CAMERAS["stereo_right"]
+    x2ros.messages[left.compressed] = _stereo_msg(7, 100_000_000)
+    x2ros.messages[right.compressed] = _stereo_msg(7, 100_110_000)
+    c = make(camera.X2Camera, camera="stereo", timeout_ms=200)
+    images, meta = await c.get_images()
+    assert [i.name for i in images] == ["stereo_left", "stereo_right"]
+    assert meta.captured_at.seconds == 7 and meta.captured_at.nanos == 100_000_000
+
+    # the right camera's frame from this trigger has not arrived yet, so there is no pair to return
+    x2ros.messages[left.compressed] = _stereo_msg(7, 200_000_000)
+    with pytest.raises(TimeoutError, match="100 ms apart"):
+        await c.get_images()
+    # one side on its own does not wait for a partner
+    images, meta = await c.get_images(filter_source_names=["stereo_left"])
+    assert [i.name for i in images] == ["stereo_left"] and meta.captured_at.nanos == 200_000_000
+
+    del x2ros.messages[right.compressed]
+    with pytest.raises(TimeoutError, match="no stereo_right image"):
+        await c.get_images()
+
+
+async def test_stereo_info_and_properties(x2ros):
+    left, right = camera.CAMERAS["stereo_left"], camera.CAMERAS["stereo_right"]
+    k = [100.0, 0, 2.0, 0, 101.0, 1.0, 0, 0, 1]
+    x2ros.messages[left.info] = Bag(width=4, height=2, k=k, d=[0.1, 0.0, 0.0, 0.0], distortion_model="equidistant")
+    x2ros.messages[right.info] = Bag(width=4, height=2, k=k, d=[0.2, 0.0, 0.0, 0.0], distortion_model="equidistant")
+    c = make(camera.X2Camera, camera="stereo")
+    info = await c.do_command({"command": "info"})
+    assert info["camera_info"]["stereo_left"]["d"][0] == 0.1 and info["camera_info"]["stereo_right"]["d"][0] == 0.2
+    assert info["topics"]["stereo_right"]["compressed"] == right.compressed
+    props = await c.get_properties()
+    assert props.intrinsic_parameters.focal_x_px == 100.0
 
 
 async def test_depth_camera(x2ros):
