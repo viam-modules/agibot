@@ -22,6 +22,14 @@ from viam.proto.app.robot import ComponentConfig
 from viam.resource.registry import Registry
 from viam.utils import dict_to_struct
 
+from agibot_d2 import base as d2_base
+from agibot_d2 import camera as d2_camera
+from agibot_d2 import d2
+from agibot_d2 import leg as d2_leg
+from agibot_d2 import lidar as d2_lidar
+from agibot_d2 import movement_sensor as d2_movement_sensor
+from agibot_d2 import odometry as d2_odometry
+from agibot_d2 import power_sensor as d2_power_sensor
 from agibot_g2 import arm, base, camera, face, g2, gripper, kinematics, lidar, movement_sensor, power_sensor, servo, ultrasonic
 from agibot_g2 import gdk as gdk_mod
 from agibot_g2.kinematics import Chain, matrix_to_quat, quat_to_ov
@@ -71,6 +79,14 @@ ALL = [
     x2_base.X2Base,
     x2_voice.X2VoiceAssistant,
     x2.X2,
+    d2.D2,
+    d2_base.D2Base,
+    d2_camera.D2Camera,
+    d2_leg.D2Leg,
+    d2_lidar.D2Lidar,
+    d2_movement_sensor.D2MovementSensor,
+    d2_odometry.D2Odometry,
+    d2_power_sensor.D2PowerSensor,
 ]
 
 
@@ -1568,6 +1584,7 @@ async def test_g2_commands(fake):
     st = await g.do_command({"command": "status"})
     assert st["motion_control"]["mode_name"] == "servo"
     assert st["whole_body"]["chassis_error"] == 0
+    assert (await g.get_status())["motion_control"]["mode_name"] == "servo"
     r = await g.do_command({"command": "joint_control", "joint_names": [fake_gdk.HEAD[0]], "positions_rad": [0.2]})
     assert r["ok"] is True
     assert fake.joints[fake_gdk.HEAD[0]] == 0.2
