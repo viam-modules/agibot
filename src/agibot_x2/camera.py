@@ -1,4 +1,4 @@
-"""Camera model for the X2's head cameras (RGB-D color and depth, stereo left and right, rear)."""
+"""Camera model for the X2's head cameras (RGB-D color and depth, stereo left and right or as a pair, rear)."""
 
 import array
 import asyncio
@@ -83,6 +83,13 @@ RGBD: Dict[str, Dict[str, List[Feed]]] = {
 }
 RGBD_INFO = {"head": PREFIX + "rgbd_head_front/rgb_camera_info"}
 
+# Stereo cameras served as one Viam camera, so one get_images call returns a left and a right
+# image from the same trigger. The names are the keys of CAMERAS, left first.
+STEREO: Dict[str, Tuple[str, str]] = {"stereo": ("stereo_left", "stereo_right")}
+# The two cameras share an external trigger and their stamps differ by about 0.1 ms, while the
+# next frame is 100 ms away, so anything under this is the same trigger.
+STEREO_MAX_SKEW_NS = 5_000_000
+
 
 def convert_depth_png(msg: Any) -> Tuple[bytes, CameraMimeType]:
     """A 16-bit PNG depth CompressedImage (millimeters) as a Viam depth map."""
@@ -133,11 +140,28 @@ def convert_compressed(msg: Any) -> Tuple[bytes, CameraMimeType]:
     raise ValueError(f"unsupported compressed image format {msg.format!r}")
 
 
-def _captured_at(msg: Any, meta: ResponseMetadata) -> None:
+def viam_distortion(model: str, d: Sequence[float]) -> Optional[DistortionParameters]:
+    """A camera info's distortion as Viam names it, or None when Viam has no such model.
+
+    viam-server fails the whole properties call on a model name it does not know. It knows
+    Brown-Conrady, which is ROS's ``plumb_bob`` (k1, k2, p1, p2, k3) with the radial terms first.
+    It has nothing for ``rational_polynomial``, the D2's front camera model, or for ``equidistant``,
+    the X2's stereo cameras' fisheye model.
+    """
+    if model == "plumb_bob" and len(d) >= 5:
+        return DistortionParameters(model="brown_conrady", parameters=[d[0], d[1], d[4], d[2], d[3]])
+    return None
+
+
+def _stamp_ns(msg: Any) -> int:
     stamp = getattr(getattr(msg, "header", None), "stamp", None)
     if stamp is None:
-        return
-    ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+        return 0
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def _captured_at(msg: Any, meta: ResponseMetadata) -> None:
+    ns = _stamp_ns(msg)
     if ns > 0:
         meta.captured_at.FromNanoseconds(ns)
 
@@ -150,6 +174,7 @@ class X2Camera(Camera, EasyResource):
         self.camera = "rgbd_color"
         self.source = CAMERAS[self.camera]
         self.rgbd: Optional[Dict[str, List[Feed]]] = None
+        self.stereo: Optional[Tuple[str, str]] = None
         self.compressed = True
         self.jpeg_quality = 85
         self.timeout_s = 2.0
@@ -164,16 +189,20 @@ class X2Camera(Camera, EasyResource):
     def validate_config(cls, config: ComponentConfig):
         attrs = struct_to_dict(config.attributes)
         camera = attrs.get("camera", "rgbd_color")
-        if camera not in CAMERAS and camera not in RGBD:
-            raise ValueError(f"camera must be one of {sorted(set(CAMERAS) | set(RGBD))}, got {camera!r}")
+        if camera not in CAMERAS and camera not in RGBD and camera not in STEREO:
+            raise ValueError(f"camera must be one of {sorted(set(CAMERAS) | set(RGBD) | set(STEREO))}, got {camera!r}")
         return [], []
 
     def reconfigure(self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]):
         attrs = struct_to_dict(config.attributes)
         self.camera = str(attrs.get("camera", "rgbd_color"))
         self.rgbd = RGBD.get(self.camera)
+        self.stereo = STEREO.get(self.camera)
         if self.rgbd is not None:
             self.source = Source(self.rgbd["color"][0].topic, self.rgbd["color"][0].topic, RGBD_INFO[self.camera])
+        elif self.stereo is not None:
+            # get_properties describes the left camera, since the pair is rectified onto it
+            self.source = CAMERAS[self.stereo[0]]
         else:
             self.source = CAMERAS[self.camera]
         self.compressed = bool(attrs.get("compressed", True)) and self.source.compressed is not None
@@ -196,6 +225,8 @@ class X2Camera(Camera, EasyResource):
     ) -> Tuple[List[NamedImage], ResponseMetadata]:
         if self.rgbd is not None:
             return await self._rgbd_images(filter_source_names)
+        if self.stereo is not None:
+            return await self._stereo_images(filter_source_names)
         if filter_source_names and self.camera not in filter_source_names:
             return [], ResponseMetadata()
         msg, compressed = await self._frame()
@@ -247,6 +278,54 @@ class X2Camera(Camera, EasyResource):
             raise TimeoutError("; ".join(errors))
         return images, meta
 
+    def _peek_side(self, name: str) -> Optional[Any]:
+        src = CAMERAS[name]
+        if self.compressed:
+            assert src.compressed is not None
+            return ros.peek(src.compressed, COMPRESSED_TYPE, max_age=1.0)
+        return ros.peek(src.image, IMAGE_TYPE, max_age=1.0)
+
+    async def _stereo_images(self, filter_source_names: Optional[Sequence[str]]) -> Tuple[List[NamedImage], ResponseMetadata]:
+        """The newest left and right images that came from one trigger.
+
+        Raises TimeoutError when no such pair shows up in time. With a filter that names one side
+        only, that side's newest image is returned without waiting for its partner.
+        """
+        assert self.stereo is not None
+        wanted = [n for n in self.stereo if not filter_source_names or n in filter_source_names]
+        if not wanted:
+            return [], ResponseMetadata()
+        deadline = asyncio.get_running_loop().time() + self.timeout_s
+        skew_ms: Optional[float] = None
+        while True:
+            msgs = {n: self._peek_side(n) for n in wanted}
+            if all(m is not None for m in msgs.values()):
+                stamps = [_stamp_ns(m) for m in msgs.values()]
+                # the newest message on each topic can be from different triggers for a moment,
+                # when one side's frame has arrived and the other's has not yet
+                if max(stamps) - min(stamps) <= STEREO_MAX_SKEW_NS:
+                    break
+                skew_ms = (max(stamps) - min(stamps)) / 1e6
+            if asyncio.get_running_loop().time() >= deadline:
+                missing = [n for n, m in msgs.items() if m is None]
+                if missing:
+                    raise TimeoutError(f"no {' or '.join(missing)} image within {self.timeout_s:.1f}s")
+                raise TimeoutError(
+                    f"no stereo pair within {self.timeout_s:.1f}s: the newest left and right images are {skew_ms:.0f} ms apart"
+                )
+            await asyncio.sleep(0.005)
+        images: List[NamedImage] = []
+        meta = ResponseMetadata()
+        for name, msg in msgs.items():
+            if self.compressed:
+                data, mime = convert_compressed(msg)
+            else:
+                data, mime = await asyncio.to_thread(lambda m=msg: convert_image(m, self.jpeg_quality))
+            if not images:
+                _captured_at(msg, meta)
+            images.append(NamedImage(name, data, mime))
+        return images, meta
+
     async def get_point_cloud(
         self, *, extra: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None, **kwargs
     ) -> Tuple[bytes, str]:
@@ -275,9 +354,11 @@ class X2Camera(Camera, EasyResource):
                     center_y_px=k[5],
                 )
             )
-            d = [float(v) for v in info.d]
-            if d:
-                props.distortion_parameters.CopyFrom(DistortionParameters(model=str(info.distortion_model), parameters=d))
+            # viam-server fails the whole call on a distortion model it does not know, such as the
+            # stereo cameras' equidistant fisheye, so we leave those out. The info command has them.
+            distortion = viam_distortion(str(info.distortion_model), [float(v) for v in info.d])
+            if distortion is not None:
+                props.distortion_parameters.CopyFrom(distortion)
         except Exception as e:  # noqa: BLE001 - properties are best effort
             LOGGER.debug("camera properties: %s", e)
         return props
@@ -288,9 +369,24 @@ class X2Camera(Camera, EasyResource):
             topics: Any = self.source._asdict()
             if self.rgbd is not None:
                 topics = {s: [f.topic for f in feeds] for s, feeds in self.rgbd.items()}
+            if self.stereo is not None:
+                return await self._stereo_info()
             try:
                 info = ros.to_plain(await self._info())
             except TimeoutError as e:
                 info = str(e)
             return {"camera": self.camera, "topics": topics, "camera_info": info}
         raise NotImplementedError(f"unknown command {cmd!r}; supported: info")
+
+    async def _stereo_info(self) -> Mapping[str, ValueTypes]:
+        assert self.stereo is not None
+        topics: Dict[str, Any] = {}
+        infos: Dict[str, Any] = {}
+        for name in self.stereo:
+            src = CAMERAS[name]
+            topics[name] = src._asdict()
+            try:
+                infos[name] = ros.to_plain(await ros.latest(src.info, INFO_TYPE, timeout=max(self.timeout_s, 2.5)))
+            except TimeoutError as e:
+                infos[name] = str(e)
+        return {"camera": self.camera, "topics": topics, "camera_info": infos}

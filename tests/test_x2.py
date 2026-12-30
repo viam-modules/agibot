@@ -360,9 +360,57 @@ async def test_camera_compressed_and_raw(x2ros):
     px = Image.open(io.BytesIO(images[0].data)).convert("RGB").getpixel((0, 0))
     assert abs(px[0] - 30) < 8 and abs(px[2] - 10) < 8
 
-    x2ros.messages[src.info] = Bag(width=4, height=2, k=[100.0, 0, 2.0, 0, 101.0, 1.0, 0, 0, 1], d=[0.1, 0.0], distortion_model="plumb_bob")
+    k = [100.0, 0, 2.0, 0, 101.0, 1.0, 0, 0, 1]
+    x2ros.messages[src.info] = Bag(width=4, height=2, k=k, d=[0.1, 0.2, 0.3, 0.4, 0.5], distortion_model="plumb_bob")
     props = await c.get_properties()
-    assert props.intrinsic_parameters.focal_y_px == 101.0 and props.distortion_parameters.model == "plumb_bob"
+    assert props.intrinsic_parameters.focal_y_px == 101.0
+    # ROS orders plumb_bob k1, k2, p1, p2, k3 and Viam's brown_conrady wants the radial terms first
+    assert props.distortion_parameters.model == "brown_conrady"
+    assert list(props.distortion_parameters.parameters) == [0.1, 0.2, 0.5, 0.3, 0.4]
+
+    # a model viam-server does not know is left out, so the call still answers with the intrinsics
+    x2ros.messages[src.info] = Bag(width=4, height=2, k=k, d=[0.1, 0.0, 0.0, 0.0], distortion_model="equidistant")
+    props = await c.get_properties()
+    assert props.intrinsic_parameters.focal_y_px == 101.0 and props.distortion_parameters.model == ""
+
+
+def _stereo_msg(sec, nanosec):
+    return Bag(format="jpeg", data=_jpeg(), header=Bag(stamp=Bag(sec=sec, nanosec=nanosec)))
+
+
+async def test_stereo_pair(x2ros):
+    left, right = camera.CAMERAS["stereo_left"], camera.CAMERAS["stereo_right"]
+    x2ros.messages[left.compressed] = _stereo_msg(7, 100_000_000)
+    x2ros.messages[right.compressed] = _stereo_msg(7, 100_110_000)
+    c = make(camera.X2Camera, camera="stereo", timeout_ms=200)
+    images, meta = await c.get_images()
+    assert [i.name for i in images] == ["stereo_left", "stereo_right"]
+    assert meta.captured_at.seconds == 7 and meta.captured_at.nanos == 100_000_000
+
+    # the right camera's frame from this trigger has not arrived yet, so there is no pair to return
+    x2ros.messages[left.compressed] = _stereo_msg(7, 200_000_000)
+    with pytest.raises(TimeoutError, match="100 ms apart"):
+        await c.get_images()
+    # one side on its own does not wait for a partner
+    images, meta = await c.get_images(filter_source_names=["stereo_left"])
+    assert [i.name for i in images] == ["stereo_left"] and meta.captured_at.nanos == 200_000_000
+
+    del x2ros.messages[right.compressed]
+    with pytest.raises(TimeoutError, match="no stereo_right image"):
+        await c.get_images()
+
+
+async def test_stereo_info_and_properties(x2ros):
+    left, right = camera.CAMERAS["stereo_left"], camera.CAMERAS["stereo_right"]
+    k = [100.0, 0, 2.0, 0, 101.0, 1.0, 0, 0, 1]
+    x2ros.messages[left.info] = Bag(width=4, height=2, k=k, d=[0.1, 0.0, 0.0, 0.0], distortion_model="equidistant")
+    x2ros.messages[right.info] = Bag(width=4, height=2, k=k, d=[0.2, 0.0, 0.0, 0.0], distortion_model="equidistant")
+    c = make(camera.X2Camera, camera="stereo")
+    info = await c.do_command({"command": "info"})
+    assert info["camera_info"]["stereo_left"]["d"][0] == 0.1 and info["camera_info"]["stereo_right"]["d"][0] == 0.2
+    assert info["topics"]["stereo_right"]["compressed"] == right.compressed
+    props = await c.get_properties()
+    assert props.intrinsic_parameters.focal_x_px == 100.0
 
 
 async def test_depth_camera(x2ros):
